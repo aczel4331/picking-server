@@ -4802,6 +4802,11 @@ def chequear_impreso(order_id):
             if order_id in impresas or str(order_id) in impresas:
                 impreso = True; fuente = "etiquetas_impresas"
         if not impreso:
+            # lo que avisan las PCs al imprimir (por lote): cuenta aunque el refresco de ML todavía no lo sepa
+            for _c, _e in _estados_canal.items():
+                if _tn_clave_ok(_c) and str(order_id) in [str(x) for x in (_e.get("etiquetas_impresas") or [])]:
+                    impreso = True; fuente = "lote"; break
+        if not impreso:
             cache = _etiquetas_cache.get(order_id) or _etiquetas_cache.get(str(order_id))
             if cache and cache.get("impreso"):
                 impreso = True; fuente = "etiquetas_cache"; ts = cache.get("impreso_ts","")
