@@ -2964,6 +2964,49 @@ def _pv_values() -> list:
     return [p for p in list(_pedidos_ml.values()) if _tn_pedido_ok(p)]
 
 
+# ── Ventas que una PC ya imprimió (aviso de la app al imprimir) ──────────────────
+# ML tarda en pasar la venta de 'ready_to_print' a 'printed' y el refresco pisa la marca "impreso" de
+# _pedidos_ml; la lista de impresas del lote se vacía con el lote nuevo. Este registro (en disco, 3 días)
+# es lo que evita que una venta recién impresa vuelva a entrar en el lote siguiente.
+_IMPRESAS_PATH = os.path.join(DATA_DIR, "impresas_logibot.json")
+_IMPRESAS_DIAS = 3
+_impresas_logibot = {}
+_impresas_lock = threading.Lock()
+
+
+def _impresas_cargar():
+    try:
+        with open(_IMPRESAS_PATH, encoding="utf-8") as f:
+            d = json.load(f)
+        if isinstance(d, dict):
+            _impresas_logibot.update({str(k): float(v) for k, v in d.items()})
+    except Exception:
+        pass
+
+
+def _impresas_registrar(order_id):
+    ahora = time.time()
+    with _impresas_lock:
+        _impresas_logibot[str(order_id)] = ahora
+        for k in [k for k, t in _impresas_logibot.items() if ahora - t > _IMPRESAS_DIAS * 86400]:
+            _impresas_logibot.pop(k, None)
+        try:
+            tmp = _IMPRESAS_PATH + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(_impresas_logibot, f)
+            os.replace(tmp, _IMPRESAS_PATH)
+        except Exception as e:
+            logger.error(f"[IMPRESAS] No se pudo guardar el registro: {e}")
+
+
+def _impresa_ts(order_id):
+    t = _impresas_logibot.get(str(order_id))
+    return t if t and time.time() - t <= _IMPRESAS_DIAS * 86400 else None
+
+
+_impresas_cargar()
+
+
 def _pv_items() -> list:
     return [(k, p) for k, p in list(_pedidos_ml.items()) if _tn_pedido_ok(p)]
 
@@ -3322,6 +3365,8 @@ def api_pedidos():
         return jsonify({"ok": False, "msg": "login", "pedidos": []}), 200
     with _lock:
         pedidos = _pv_values()
+    pedidos = [dict(p, impreso_logibot=_impresa_ts(p.get("order_id"))) if _impresa_ts(p.get("order_id")) else p
+               for p in pedidos]
     for p in pedidos:
         log = p.get("logistica","")
         if log and (not p.get("tipo") or p.get("tipo") == "desconocido"):
@@ -4801,6 +4846,8 @@ def chequear_impreso(order_id):
             impresas = _estado.get("etiquetas_impresas",[])
             if order_id in impresas or str(order_id) in impresas:
                 impreso = True; fuente = "etiquetas_impresas"
+        if not impreso and _impresa_ts(order_id):
+            impreso = True; fuente = "logibot"
         if not impreso:
             # lo que avisan las PCs al imprimir (por lote): cuenta aunque el refresco de ML todavía no lo sepa
             for _c, _e in _estados_canal.items():
@@ -4817,6 +4864,7 @@ def chequear_impreso(order_id):
 @requiere_auth
 def marcar_impreso(order_id):
     _tn_exigir_orden(order_id)
+    _impresas_registrar(order_id)
     with _lock:
         if order_id in _pedidos_ml:
             _pedidos_ml[order_id]["impreso"] = True
@@ -5258,6 +5306,7 @@ def fase2_marcar_impresa(order_id):
     est   = _get_estado(clave)
     nuevo_estado = "idle"
     _tn_exigir_orden(order_id)
+    _impresas_registrar(order_id)
     with _lock:
         if order_id not in est.get("etiquetas_impresas",[]):
             est.setdefault("etiquetas_impresas",[]).append(order_id)

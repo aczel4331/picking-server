@@ -76,3 +76,4 @@ logo_cache_*.png
 
 # facturas reales de muestra (datos personales)
 pruebas/facturas_muestra/
+impresas_recientes.json
