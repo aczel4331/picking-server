@@ -2964,44 +2964,429 @@ def _pv_values() -> list:
     return [p for p in list(_pedidos_ml.values()) if _tn_pedido_ok(p)]
 
 
-# ── Ventas que una PC ya imprimió (aviso de la app al imprimir) ──────────────────
-# ML tarda en pasar la venta de 'ready_to_print' a 'printed' y el refresco pisa la marca "impreso" de
-# _pedidos_ml; la lista de impresas del lote se vacía con el lote nuevo. Este registro (en disco, 3 días)
-# es lo que evita que una venta recién impresa vuelva a entrar en el lote siguiente.
+# ── Ventas que Logibot ya imprimió: registro por ENVÍO (v2) ─────────────────────────────────────────
+# ML tarda en pasar la venta de 'ready_to_print' a 'printed', el refresco pisa la marca "impreso" de
+# _pedidos_ml y el lote nuevo vacía su lista de impresas. Este registro (en disco, 7 días) es lo que evita
+# que una etiqueta ya impresa vuelva a entrar en un lote y se imprima/arme otra vez.
+# · La etiqueta es del ENVÍO: cada registro guarda el shipping_id y TODAS sus órdenes, y coincide por
+#   cualquiera de ellas (aunque el refresco cambie la venta principal del pack).
+# · Estados: 'confirmada' (la PC avisó que la imprimió: oculta y bloquea) y 'entregada' (el servidor
+#   entregó el PDF pero no llegó la confirmación: solo avisa, para no perder ventas si la impresora falló).
+# · Si a un envío registrado le aparece una orden nueva, el registro NO cuenta ([IMPRESAS] grupo cambió).
+# · Lee también el formato viejo {order_id: ts} (4.1.39).
 _IMPRESAS_PATH = os.path.join(DATA_DIR, "impresas_logibot.json")
-_IMPRESAS_DIAS = 3
-_impresas_logibot = {}
+_IMPRESAS_DIAS = 7
+_impresas_logibot = {}        # rid -> registro (rid = shipping_id, o "o:<order_id>" si no se conoce el envío)
+_impresas_idx_orden = {}      # order_id -> rid
+_impresas_idx_ship = {}       # shipping_id -> rid
 _impresas_lock = threading.Lock()
+_impresas_avisos_grupo = set()
+
+
+def _impresas_rid(oid, ship):
+    return str(ship) if ship else "o:" + str(oid)
+
+
+def _impresas_lista(orders):
+    out = []
+    for o in (orders or []):
+        o = str(o or "").strip()
+        if o and _oid_ok(o) and o not in out:
+            out.append(o)
+    return out[:50]
+
+
+def _impresas_reindexar():
+    _impresas_idx_orden.clear()
+    _impresas_idx_ship.clear()
+    for rid, r in sorted(_impresas_logibot.items(), key=lambda kv: float(kv[1].get("ts") or 0)):
+        if r.get("ship"):
+            _impresas_idx_ship[str(r["ship"])] = rid
+        for o in (r.get("orders") or [r.get("oid")]):
+            if o:
+                _impresas_idx_orden[str(o)] = rid
+
+
+def _impresas_podar(ahora):
+    lim = _IMPRESAS_DIAS * 86400
+    for rid in [k for k, r in _impresas_logibot.items() if ahora - float(r.get("ts") or 0) > lim]:
+        _impresas_logibot.pop(rid, None)
+
+
+def _impresas_normalizar(k, v):
+    """(rid, registro) desde el archivo: v2 (dict) o v1 ({order_id: ts})."""
+    if isinstance(v, (int, float)):
+        oid = str(k)
+        return "o:" + oid, {"oid": oid, "ship": "", "orders": [oid], "estado": "confirmada", "ts": float(v),
+                            "fuente": "v1", "usuario": "", "lote_id": "", "ver": "", "cuenta": "",
+                            "reimpresiones": []}
+    if not isinstance(v, dict) or not v.get("oid"):
+        return None, None
+    r = dict(v)
+    r["oid"] = str(r.get("oid"))
+    r["ship"] = str(r.get("ship") or "")
+    r["orders"] = _impresas_lista(r.get("orders")) or [r["oid"]]
+    r["estado"] = r.get("estado") if r.get("estado") in ("confirmada", "entregada") else "confirmada"
+    r["ts"] = float(r.get("ts") or 0)
+    r["reimpresiones"] = list(r.get("reimpresiones") or [])
+    return _impresas_rid(r["oid"], r["ship"]), r
+
+
+_impresas_file_lock = threading.Lock()   # escritura del archivo, FUERA de _impresas_lock
+_impresas_seq = [0, 0]                   # [última versión armada, última escrita]
+
+
+def _impresas_snapshot():
+    """Llamar con _impresas_lock tomado: (versión, JSON) para escribir después, fuera del lock."""
+    _impresas_seq[0] += 1
+    return _impresas_seq[0], json.dumps({"v": 2, "registros": _impresas_logibot}, ensure_ascii=False)
+
+
+def _impresas_escribir(snap):
+    """Escritura atómica del registro, fuera de _impresas_lock. Nunca pisa una versión más nueva."""
+    if not snap:
+        return
+    seq, txt = snap
+    with _impresas_file_lock:
+        if seq <= _impresas_seq[1]:
+            return
+        try:
+            tmp = _IMPRESAS_PATH + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(txt)
+            os.replace(tmp, _IMPRESAS_PATH)
+            _impresas_seq[1] = seq
+        except Exception as e:
+            logger.error(f"[IMPRESAS] No se pudo guardar el registro: {e}")
 
 
 def _impresas_cargar():
     try:
         with open(_IMPRESAS_PATH, encoding="utf-8") as f:
             d = json.load(f)
-        if isinstance(d, dict):
-            _impresas_logibot.update({str(k): float(v) for k, v in d.items()})
     except Exception:
-        pass
+        return
+    if not isinstance(d, dict):
+        return
+    regs = d.get("registros") if d.get("v") == 2 and isinstance(d.get("registros"), dict) else d
+    with _impresas_lock:
+        _impresas_logibot.clear()
+        for k, v in regs.items():
+            try:
+                rid, r = _impresas_normalizar(k, v)
+            except Exception:
+                rid = None
+            if rid:
+                _impresas_logibot[rid] = r
+        _impresas_podar(time.time())
+        _impresas_reindexar()
 
 
-def _impresas_registrar(order_id):
+def _grupo_de(oid, ship=""):
+    """Envío de una venta: {oid (principal), ship, orders, cuenta}. Busca en _pedidos_ml (como clave o dentro
+    de _orders_agrupadas, o por shipping_id si se pasa) y si no en los lotes de _estados_canal
+    (_order_id/_shipping_id/_orders). Sin datos: solo la venta. No llamar con _lock tomado."""
+    oid = str(oid or "").strip()
+    ship = str(ship or "").strip()
+
+    def _de_pml(k, p):
+        ords = _impresas_lista(p.get("_orders_agrupadas") or [p.get("order_id") or k])
+        if oid and oid not in ords:
+            ords.append(oid)
+        return {"oid": str(p.get("order_id") or k), "ship": str(p.get("shipping_id") or ""),
+                "orders": ords, "cuenta": p.get("_cuenta", "")}
+
+    with _lock:
+        p = _pedidos_ml.get(oid)
+        if p is not None and _tn_pedido_ok(p):
+            return _de_pml(oid, p)
+        for k, p in list(_pedidos_ml.items()):
+            if not _tn_pedido_ok(p):
+                continue
+            if oid in [str(x) for x in (p.get("_orders_agrupadas") or [])] or (
+                    ship and str(p.get("shipping_id") or "") == ship):
+                return _de_pml(k, p)
+    g = _grupo_de_lote(oid, ship=ship)
+    if g:
+        return g
+    return {"oid": oid, "ship": ship, "orders": [oid] if oid else [], "cuenta": ""}
+
+
+def _grupo_de_lote(oid, clave=None, ship=""):
+    """Envío de una venta según el LOTE (lo que realmente se armó): pedidos[n] con _order_id/_shipping_id/
+    _orders. Busca primero en el lote `clave` (usuario/cuenta/canal de la llamada) y después en cualquier lote
+    de la tienda. None si no está en ningún lote. No llamar con _lock tomado."""
+    oid = str(oid or "").strip()
+    ship = str(ship or "").strip()
+    with _lock:
+        claves = [c for c in list(_estados_canal) if _tn_clave_ok(c)]
+        if clave and clave in claves:
+            claves.remove(clave)
+            claves.insert(0, clave)
+        for c in claves:
+            est = _estados_canal.get(c) or {}
+            for lp in list((est.get("pedidos") or {}).values()):
+                if not isinstance(lp, dict):
+                    continue
+                ords = _impresas_lista(lp.get("_orders"))
+                if (str(lp.get("_order_id") or "") == oid or (oid and oid in ords)
+                        or (ship and str(lp.get("_shipping_id") or "") == ship)):
+                    principal = str(lp.get("_order_id") or oid)
+                    ords = ords or [principal]
+                    if oid and oid not in ords:
+                        ords.append(oid)
+                    return {"oid": principal, "ship": str(lp.get("_shipping_id") or ""), "orders": ords,
+                            "cuenta": lp.get("_cuenta", "") or (c.split(":", 1)[0] if ":" in c else "")}
+    return None
+
+
+def _impresas_cambio_grupo(r, ship, cur):
+    """('', '') si el envío actual es el mismo grupo que el registrado; si no ('envio' | 'ordenes', motivo).
+    'envio': la venta está ahora en OTRO envío (otra etiqueta). 'ordenes': al envío se le sumaron órdenes que
+    no estaban (también para un registro viejo sin envío conocido)."""
+    if r.get("ship") and ship and ship != r["ship"]:
+        return "envio", f"envío {r['ship']} → {ship}"
+    nuevas = sorted(set(cur) - set(r.get("orders") or []))
+    return ("ordenes", f"órdenes nuevas {nuevas}") if nuevas else ("", "")
+
+
+def _impresa_info(oid="", ship="", orders=None, resolver=True, log=True, estricto=False):
+    """Registro (copia, con 'rid') que coincide con la venta/envío por order_id, shipping_id o cualquiera
+    de sus órdenes; None si no hay o venció.
+    · Grupo cambió (se sumó una orden que no estaba): None para las LISTAS (no se oculta: hay que armarla);
+      con estricto=True (/guardada y botón de fila) se devuelve igual, con 'grupo_cambio', para bloquear.
+    · La venta pasó a otro envío: None siempre."""
+    oid = str(oid or "").strip()
+    ship = str(ship or "").strip()
+    ords = _impresas_lista(orders)
+    if resolver and (not ship or len(ords) < 1):
+        g = _grupo_de(oid, ship)
+        ship = ship or g["ship"]
+        ords = ords or g["orders"]
+    cur = set(ords) | ({oid} if oid else set())
+    ahora = time.time()
+    lim = _IMPRESAS_DIAS * 86400
+    with _impresas_lock:
+        rids = []
+        if ship and ship in _impresas_idx_ship:
+            rids.append(_impresas_idx_ship[ship])
+        for o in [oid] + ords:
+            rid = _impresas_idx_orden.get(o)
+            if rid and rid not in rids:
+                rids.append(rid)
+        cands = [(rid, _impresas_logibot[rid]) for rid in rids
+                 if rid in _impresas_logibot and ahora - float(_impresas_logibot[rid].get("ts") or 0) <= lim]
+        if not cands:
+            return None
+        cands.sort(key=lambda x: (x[1].get("estado") == "confirmada", float(x[1].get("ts") or 0)), reverse=True)
+        rid, r = cands[0]
+        tipo, motivo = _impresas_cambio_grupo(r, ship, cur)
+        if tipo == "envio" or (tipo and not estricto):
+            clave_aviso = (rid, ship, tuple(sorted(cur)))
+            if log and clave_aviso not in _impresas_avisos_grupo:
+                if len(_impresas_avisos_grupo) > 2000:
+                    _impresas_avisos_grupo.clear()
+                _impresas_avisos_grupo.add(clave_aviso)
+                logger.warning(f"[IMPRESAS] grupo cambió #{oid or r.get('oid')} envío {ship or r.get('ship')}: "
+                               f"{motivo} (registrado {r.get('orders')}, {r.get('estado')}) — no se oculta")
+            return None
+        out = dict(r, rid=rid)
+        out["orders"] = list(r.get("orders") or [])
+        out["reimpresiones"] = list(r.get("reimpresiones") or [])
+        out["nuevas"] = list(r.get("nuevas") or [])
+        if tipo:
+            out["grupo_cambio"] = motivo
+            out["grupo_nuevas"] = sorted(cur - set(r.get("orders") or []))
+        return out
+
+
+def _ship_si_principal(oid):
+    """shipping_id del envío del que `oid` es la venta PRINCIPAL (lote o _pedidos_ml), o ''."""
+    oid = str(oid or "")
+    g = _grupo_de_lote(oid)
+    if g and g.get("oid") == oid and g.get("ship"):
+        return g["ship"]
+    with _lock:
+        p = _pedidos_ml.get(oid)
+        if p is not None and _tn_pedido_ok(p):
+            return str(p.get("shipping_id") or "")
+    return ""
+
+
+def _impresas_registrar(order_id, ship="", orders=None, estado="confirmada", fuente="", usuario="",
+                        lote_id="", ver="", cuenta="", clave_lote=None):
+    """Registra la venta/envío como 'confirmada' o 'entregada'. Devuelve el registro (copia) o None.
+    · Órdenes de una 'confirmada' sin `orders` (apps viejas): las del pedido del LOTE (lo que se armó; primero
+      el lote `clave_lote`); si no está en ningún lote, SOLO la venta (+ su envío), nunca las _orders_agrupadas.
+    · Una 'entregada' completa con _grupo_de.
+    · Una 'confirmada' nunca se degrada ni se agranda con una 'entregada' (orden, estado, usuario, ts y
+      reimpresiones quedan): las órdenes nuevas del envío se anotan aparte en 'nuevas'. Solo una nueva
+      'confirmada' (la PC imprimió el grupo que creció) suma esas órdenes.
+    · Registro viejo sin envío: se le completa el envío solo si su venta es la principal; nunca suma órdenes."""
+    oid = str(order_id or "").strip()
+    if not oid or not _oid_ok(oid):
+        return None
+    estado = estado if estado in ("confirmada", "entregada") else "confirmada"
+    ship = str(ship or "").strip()
+    if ship and not _oid_ok(ship):
+        ship = ""
+    ords = _impresas_lista(orders)
+    if estado == "confirmada" and not ords:
+        g = _grupo_de_lote(oid, clave_lote)
+        if g:
+            ords = g["orders"]
+        else:
+            g = _grupo_de(oid, ship)
+            ords = [oid]
+        ship = ship or g["ship"]
+        cuenta = cuenta or g.get("cuenta", "")
+    elif not ship or not ords:
+        g = _grupo_de(oid, ship)
+        ship = ship or g["ship"]
+        ords = ords or g["orders"]
+        cuenta = cuenta or g.get("cuenta", "")
+    if oid not in ords:
+        ords.insert(0, oid)
+    usuario = str(usuario or "")[:60]
+    lote_id = str(lote_id or "")[:80]
+    ver = str(ver or "")[:30]
+
+    def _viejo(o_list):
+        for o in o_list:
+            k = _impresas_idx_orden.get(o)
+            if k in _impresas_logibot and not _impresas_logibot[k].get("ship"):
+                return k
+        return None
+
+    ship_viejo = ""
+    if ship:                          # registro viejo (sin envío) que coincide por la orden: ¿de qué envío es?
+        with _impresas_lock:
+            k = None if ship in _impresas_logibot else _viejo(ords)
+            oid_viejo = _impresas_logibot[k].get("oid") if k else ""
+        if oid_viejo:
+            ship_viejo = _ship_si_principal(oid_viejo)
     ahora = time.time()
     with _impresas_lock:
-        _impresas_logibot[str(order_id)] = ahora
-        for k in [k for k, t in _impresas_logibot.items() if ahora - t > _IMPRESAS_DIAS * 86400]:
-            _impresas_logibot.pop(k, None)
-        try:
-            tmp = _IMPRESAS_PATH + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(_impresas_logibot, f)
-            os.replace(tmp, _IMPRESAS_PATH)
-        except Exception as e:
-            logger.error(f"[IMPRESAS] No se pudo guardar el registro: {e}")
+        _impresas_podar(ahora)
+        rid = _impresas_rid(oid, ship)
+        prev_rid = rid if rid in _impresas_logibot else _viejo(ords)
+        prev = _impresas_logibot.get(prev_rid) if prev_rid else None
+        if prev is not None and not prev.get("ship") and ship and ship_viejo and ship_viejo != ship:
+            prev = None                    # el registro viejo es de OTRO envío: no se toca
+        if prev is not None and prev.get("ship") and _impresas_cambio_grupo(prev, ship, ords)[0] == "envio":
+            prev = None
+        if prev is None:
+            r = {"oid": oid, "ship": ship, "orders": ords, "estado": estado, "ts": ahora, "fuente": fuente,
+                 "usuario": usuario, "lote_id": lote_id, "ver": ver, "cuenta": cuenta, "reimpresiones": []}
+            if estado == "entregada":
+                r["entregas"] = 1
+        else:
+            r = dict(prev)
+            r["orders"] = list(prev.get("orders") or [])
+            r["reimpresiones"] = list(prev.get("reimpresiones") or [])
+            r["nuevas"] = list(prev.get("nuevas") or [])
+            r["cuenta"] = prev.get("cuenta") or cuenta
+            if not prev.get("ship") and ship and ship_viejo == ship:
+                r["ship"] = ship               # registro viejo: su venta es la principal de este envío
+            nuevas = [o for o in ords if o not in r["orders"]]
+            entrada = {"orders": nuevas, "ts": ahora, "estado": estado, "fuente": fuente, "usuario": usuario,
+                       "lote_id": lote_id, "ver": ver}
+            if prev.get("estado") == "confirmada":
+                if estado == "entregada":
+                    r["entregas"] = int(prev.get("entregas") or 0) + 1
+                    if nuevas:
+                        r["nuevas"] = (r["nuevas"] + [entrada])[-20:]
+                else:
+                    r["confirmaciones"] = int(prev.get("confirmaciones") or 1) + 1
+                    r["usuario"] = prev.get("usuario") or usuario
+                    r["ver"] = prev.get("ver") or ver
+                    r["lote_id"] = prev.get("lote_id") or lote_id
+                    if nuevas and float(prev.get("real_ts") or 0) > float(prev.get("aviso_ts") or 0):
+                        # se le entregó la etiqueta real (supervisor) después del último aviso: ya armó todo
+                        r["orders"] = _impresas_lista(r["orders"] + nuevas)
+                        r["nuevas"] = (r["nuevas"] + [entrada])[-20:]
+                    elif nuevas:               # p.ej. una PC vieja "confirma" la hoja de aviso: no suma
+                        entrada["sin_etiqueta"] = True
+                        r["nuevas"] = (r["nuevas"] + [entrada])[-20:]
+                        logger.warning(f"[IMPRESAS] confirmación de #{oid} con órdenes nuevas {nuevas} sin etiqueta "
+                                       f"real entregada después del aviso — no se suman (envío {r.get('ship') or '-'})")
+            elif estado == "confirmada":       # entregada → confirmada: lo que se armó/confirmó
+                r["orders"] = list(ords)
+                r.update(estado="confirmada", ts=ahora, ts_entrega=prev.get("ts"), fuente=fuente,
+                         usuario=usuario or prev.get("usuario", ""), lote_id=lote_id or prev.get("lote_id", ""),
+                         ver=ver or prev.get("ver", ""))
+            else:
+                r["orders"] = _impresas_lista(r["orders"] + nuevas)
+                r["entregas"] = int(prev.get("entregas") or 0) + 1
+            if not r["nuevas"]:
+                r.pop("nuevas", None)
+        rid = _impresas_rid(r["oid"], r.get("ship"))
+        if prev is not None and prev_rid and prev_rid != rid:
+            _impresas_logibot.pop(prev_rid, None)
+        _impresas_logibot[rid] = r
+        _impresas_reindexar()
+        snap = _impresas_snapshot()
+        out = dict(r, rid=rid)
+        out["orders"] = list(r["orders"])
+        out["reimpresiones"] = list(r.get("reimpresiones") or [])
+    _impresas_escribir(snap)
+    return out
+
+
+def _impresas_agregar_reimpresion(rid, entrada):
+    with _impresas_lock:
+        r = _impresas_logibot.get(rid)
+        if r is None:
+            return
+        r["reimpresiones"] = (list(r.get("reimpresiones") or []) + [entrada])[-20:]
+        snap = _impresas_snapshot()
+    _impresas_escribir(snap)
+
+
+def _impresas_marcar(rid, **campos):
+    """Anota campos sueltos en un registro (aviso_ts / real_ts)."""
+    with _impresas_lock:
+        r = _impresas_logibot.get(rid)
+        if r is None:
+            return
+        r.update(campos)
+        snap = _impresas_snapshot()
+    _impresas_escribir(snap)
 
 
 def _impresa_ts(order_id):
-    t = _impresas_logibot.get(str(order_id))
-    return t if t and time.time() - t <= _IMPRESAS_DIAS * 86400 else None
+    """Compatibilidad: epoch de la 'confirmada' de esa venta, o None."""
+    r = _impresa_info(order_id, resolver=False, log=False)
+    return r["ts"] if r and r.get("estado") == "confirmada" else None
+
+
+def _hora_uy(ts, fmt="%H:%M"):
+    try:
+        return datetime.fromtimestamp(float(ts), timezone(timedelta(hours=-3))).strftime(fmt)
+    except Exception:
+        return ""
+
+
+def _impresa_en_respuesta(p, base=None, oid=None):
+    """Copia del pedido (o de `base`) para la RESPUESTA (nunca toca _pedidos_ml): una 'confirmada' sale
+    impresa y con substatus 'printed' (las apps viejas la sacan de la lista y del lote); una 'entregada'
+    solo se anota."""
+    r = _impresa_info(oid or p.get("order_id"), p.get("shipping_id"), p.get("_orders_agrupadas"), resolver=False,
+                      log=False, estricto=True)
+    src = p if base is None else base
+    if not r:
+        return src
+    q = dict(src)
+    if r.get("estado") == "confirmada" and r.get("grupo_cambio"):
+        # envío ya impreso al que se le sumó una orden: NO se oculta (hay que armarla), solo se informa
+        q.update(impreso_estado="grupo_cambio", impreso_nuevas=list(r.get("grupo_nuevas") or []),
+                 impreso_logibot=r.get("ts"), impreso_por=r.get("usuario", ""))
+    elif r.get("estado") == "confirmada":
+        q.update(impreso=True, substatus="printed", substatus_ml=src.get("substatus", ""),
+                 impreso_logibot=r.get("ts"), impreso_por=r.get("usuario", ""), impreso_estado="confirmada")
+    else:
+        q.update(impreso_estado="entregada", impreso_logibot=r.get("ts"))
+    return q
 
 
 _impresas_cargar()
@@ -3066,7 +3451,7 @@ _TENANT_READY = {
     # pedidos y etiquetas
     "api_pedidos", "api_refresh", "api_pedidos_estados", "api_verificar_ahora",
     "chequear_impreso", "marcar_impreso", "api_cuentas", "auth_status", "api_cortes",
-    "api_etiqueta", "api_etiqueta_guardada", "api_etiqueta_descargar", "api_etiquetas_zip",
+    "api_etiqueta", "api_etiqueta_guardada", "api_etiqueta_reimpresion", "api_etiqueta_descargar", "api_etiquetas_zip",
     "api_imagen_sku",
     # configuración, alertas, métricas, aprobaciones
     "api_config_app_get", "api_config_app_post", "api_config_app_excel", "api_config_app_excel_get",
@@ -3365,12 +3750,14 @@ def api_pedidos():
         return jsonify({"ok": False, "msg": "login", "pedidos": []}), 200
     with _lock:
         pedidos = _pv_values()
-    pedidos = [dict(p, impreso_logibot=_impresa_ts(p.get("order_id"))) if _impresa_ts(p.get("order_id")) else p
-               for p in pedidos]
-    for p in pedidos:
+    # Ventas ya impresas por Logibot (registro por envío): SOLO en la copia de la respuesta
+    pedidos = [_impresa_en_respuesta(p) for p in pedidos]
+    for i, p in enumerate(pedidos):
         log = p.get("logistica","")
         if log and (not p.get("tipo") or p.get("tipo") == "desconocido"):
+            p = dict(p)                 # copia: no tocar _pedidos_ml
             p["tipo"] = _calcular_tipo(log, p.get("tags",[]), p.get("shipping_id",""))
+            pedidos[i] = p
     # NO lanzar refresh por cada llamada a /api/pedidos —
     # el sync periódico (_sync_pedidos_ml_periodico) ya lo maneja cada 120s.
     # Lanzarlo aquí multiplicaba la carga en Waitress con cada poll del cliente.
@@ -3830,11 +4217,51 @@ def api_etiqueta(order_id):
         return jsonify({"ok": False, "msg": "Número de venta inválido."}), 400
     _tn_exigir_orden(order_id)
     try:
-        return _api_etiqueta_impl(order_id)
+        # Botón "Imprimir" de la fila (app, header X-Logibot-Imprime: fila): mismo candado que /guardada.
+        # La pre-descarga y las apps viejas no mandan el header: igual que siempre.
+        es_fila = (request.headers.get("X-Logibot-Imprime", "").strip().lower() == "fila" and _es_llamada_app())
+        ctx = _candado_entrega(order_id, _ship_de_body(), "[REIMPRESION-FILA]") if es_fila else None
+        if ctx and ctx.get("respuesta") is not None:
+            return ctx["respuesta"]
+        resp = _api_etiqueta_impl(order_id)
+        if es_fila:
+            _registrar_fila(order_id, resp, ctx)
+        return resp
     except Exception as e:
         logger.error(f"[ETIQUETA] Error inesperado para {order_id}: {e}")
         return _html_error("Error interno al obtener etiqueta",
                            f"Pedido #{_e(order_id)}<br>Error: {_e(str(e)[:200])}"), 200
+
+
+def _ship_de_body():
+    try:
+        body = request.get_json(silent=True) if request.is_json else None
+        s = str((body or {}).get("shipping_id", "") or "").strip() if isinstance(body, dict) else ""
+        return s if _oid_ok(s) else ""
+    except Exception:
+        return ""
+
+
+def _registrar_fila(order_id, resp, ctx=None):
+    """Botón "Imprimir" de la fila: si se entregó la etiqueta real queda 'entregada' (fuente fila); con token
+    de supervisor, además la reimpresión. La pre-descarga del lote no manda el header y NO se registra."""
+    try:
+        if getattr(resp, "status_code", 0) != 200 or getattr(resp, "mimetype", "") != "application/pdf":
+            return
+        ctx = ctx or {}
+        ship = _ship_de_body()
+        antes = ctx.get("reg")
+        usuario = _tn().usuario or ""
+        ver = str(request.headers.get("X-Client-Version", "") or "")[:30]
+        lote_id = str(request.headers.get("X-Lote-Id", "") or "")[:80]
+        r = _impresas_registrar(order_id, ship, estado="entregada", fuente="fila", usuario=usuario,
+                                lote_id=lote_id, ver=ver)
+        _candado_real_entregado(order_id, ctx, r, "[REIMPRESION-FILA]")
+        logger.warning(f"[REIMPRESION-FILA] #{order_id} envío {(r or {}).get('ship') or '-'} usuario {usuario or '-'} "
+                       f"ver {ver or '-'} (antes: {(antes or {}).get('estado') or 'sin registro'}"
+                       f"{' ' + _hora_uy(antes.get('ts')) if antes else ''})")
+    except Exception as e:
+        logger.error(f"[REIMPRESION-FILA] #{order_id}: {e}")
 
 
 def _api_etiqueta_impl(order_id):
@@ -4526,9 +4953,152 @@ def api_lote_backup_ultimo():
         return jsonify({"ok": False, "msg": str(e)}), 500
 
 
+_reimp_tokens = {}            # token -> {oid, exp, usuario, motivo, lote_id, ver}
+_reimp_lock = threading.Lock()
+
+
+def _es_llamada_app() -> bool:
+    """¿La llamada viene de la app (X-API-Key válida o token firmado)? El panel web (sesión, sin clave)
+    no: para él /guardada se comporta exactamente como siempre."""
+    if _tn().via == "token":
+        return True
+    k = (request.headers.get("X-API-Key") or request.args.get("key") or request.args.get("api_key") or "").strip()
+    if not k:
+        return False
+    validas = {API_KEY}
+    if os.environ.get("ALLOW_LEGACY_KEYS", "1").strip() != "0":
+        validas |= {"everest2024", "everest2025"}
+    validas.discard("")
+    return k in validas
+
+
+def _candado_entrega(order_id, ship_q, prefijo):
+    """Candado común de /guardada y del botón de fila. Devuelve {reg, dtok, respuesta, ...}:
+    respuesta = hoja de aviso si el envío ya está 'confirmada' (aunque el grupo haya crecido) y no hay token
+    de supervisor válido; None = se entrega la etiqueta real."""
+    lote_id = str(request.headers.get("X-Lote-Id") or request.args.get("lote_id") or "")[:80]
+    usuario = _tn().usuario or ""
+    ver = str(request.headers.get("X-Client-Version", "") or "")[:30]
+    reg = _impresa_info(order_id, ship_q, estricto=True)
+    ctx = {"reg": reg, "dtok": None, "respuesta": None, "lote_id": lote_id, "usuario": usuario, "ver": ver,
+           "ship": (reg or {}).get("ship") or ship_q}
+    tok = request.headers.get("X-Reimpresion-Token", "")
+    if tok:
+        ctx["dtok"] = _reimp_consumir(tok, order_id)
+        if not ctx["dtok"]:
+            logger.warning(f"{prefijo} token de reimpresión inválido o vencido #{order_id} ver {ver or '-'}")
+    if ctx["dtok"] or not reg or reg.get("estado") != "confirmada":
+        return ctx
+    ship = ctx["ship"]
+    hora = _hora_uy(reg.get("ts"))
+    por = reg.get("usuario") or ""
+    gc = f" · grupo cambió: {reg['grupo_cambio']}" if reg.get("grupo_cambio") else ""
+    if os.environ.get("GUARDADA_YA_IMPRESA", "aviso").strip().lower() == "servir":
+        logger.warning(f"{prefijo} ya impresa (modo servir, se entrega igual) #{order_id} envío {ship or '-'} "
+                       f"impresa {hora} por {por or '-'}{gc} · pide {usuario or '-'} ver {ver or '-'} lote {lote_id or '-'}")
+        ctx["servir"] = True
+        return ctx
+    logger.warning(f"{prefijo} BLOQUEADA ya impresa #{order_id} envío {ship or '-'} impresa {hora} por {por or '-'} "
+                   f"(lote {reg.get('lote_id') or '-'}){gc} · pide {usuario or '-'} ver {ver or '-'} lote {lote_id or '-'}")
+    _impresas_marcar(reg["rid"], aviso_ts=time.time())
+    cabeceras = {"X-Logibot-Ya-Impresa": "1", "X-Logibot-Impresa-Hora": hora,
+                 "X-Logibot-Impresa-Por": por.encode("ascii", "replace").decode("ascii"),
+                 "Cache-Control": "no-store"}
+    if reg.get("grupo_cambio"):
+        cabeceras["X-Logibot-Grupo-Cambio"] = "1"
+    aviso = _pdf_aviso_ya_impresa(order_id, ship, _hora_uy(reg.get("ts"), "%d/%m %H:%M"), por)
+    if not aviso:
+        ctx["respuesta"] = (jsonify({"ok": False, "ya_impresa": True,
+                                     "msg": f"La etiqueta #{order_id} ya fue impresa ({hora} por {por or 'otra PC'})."}),
+                            409, cabeceras)
+        return ctx
+    cabeceras["Content-Disposition"] = f"inline; filename=ya_impresa_{order_id}.pdf"
+    ctx["respuesta"] = Response(aviso, status=200, mimetype="application/pdf", headers=cabeceras)
+    return ctx
+
+
+def _candado_real_entregado(order_id, ctx, reg_nuevo, prefijo):
+    """Se entregó la etiqueta REAL: si fue con token (o modo servir) sobre un envío ya registrado, queda la
+    reimpresión en el historial y real_ts (permite que la próxima confirmación sume las órdenes nuevas)."""
+    dtok = ctx.get("dtok")
+    if not dtok and not ctx.get("servir"):
+        return
+    reg = reg_nuevo or ctx.get("reg")
+    if not reg:
+        return
+    if dtok:
+        _impresas_agregar_reimpresion(reg["rid"], {
+            "ts": time.time(), "usuario": ctx.get("usuario") or dtok.get("usuario", ""),
+            "motivo": dtok.get("motivo", ""), "lote_id": ctx.get("lote_id") or dtok.get("lote_id", ""),
+            "ver": ctx.get("ver", ""), "origen": prefijo})
+        logger.warning(f"[REIMPRESION] usada #{order_id} envío {reg.get('ship') or '-'} usuario "
+                       f"{ctx.get('usuario') or dtok.get('usuario') or '-'} motivo '{dtok.get('motivo', '')}' "
+                       f"ver {ctx.get('ver') or '-'} lote {ctx.get('lote_id') or '-'} (estado {reg.get('estado', '-')}"
+                       f"{', grupo cambió' if (ctx.get('reg') or {}).get('grupo_cambio') else ''}) {prefijo}")
+    _impresas_marcar(reg["rid"], real_ts=time.time())
+
+
+def _reimp_consumir(tok, oid):
+    """Token de reimpresión válido para ESA venta → lo consume (un solo uso) y devuelve sus datos."""
+    tok = str(tok or "").strip()
+    if not tok:
+        return None
+    ahora = time.time()
+    with _reimp_lock:
+        for k in [k for k, v in _reimp_tokens.items() if v.get("exp", 0) < ahora]:
+            _reimp_tokens.pop(k, None)
+        d = _reimp_tokens.get(tok)
+        if not d or d.get("oid") != str(oid):
+            return None
+        return _reimp_tokens.pop(tok)
+
+
+def _pdf_aviso_ya_impresa(oid, ship, cuando, usuario):
+    """Hoja A6 que la impresora saca EN LUGAR de una etiqueta ya impresa (las PCs viejas imprimen lo que
+    reciben): bien visible, con texto real (no la marca como 'en blanco' el control de la app)."""
+    try:
+        import io
+        from reportlab.lib.pagesizes import A6
+        from reportlab.pdfgen import canvas as rl_canvas
+        buf = io.BytesIO()
+        w, h = A6
+        c = rl_canvas.Canvas(buf, pagesize=A6)
+        c.setTitle(f"Etiqueta ya impresa #{oid}")
+        c.setLineWidth(6)
+        c.rect(8, 8, w - 16, h - 16)
+        c.setFillGray(0)
+        c.rect(8, h - 118, w - 16, 110, fill=1, stroke=0)
+        c.setFillGray(1)
+        c.setFont("Helvetica-Bold", 30)
+        c.drawCentredString(w / 2, h - 52, "ETIQUETA")
+        c.drawCentredString(w / 2, h - 92, "YA IMPRESA")
+        c.setFillGray(0)
+        c.setFont("Helvetica-Bold", 15)
+        c.drawCentredString(w / 2, h - 150, f"{cuando} por {usuario or 'otra PC'}"[:40])
+        c.setFont("Helvetica", 11)
+        c.drawCentredString(w / 2, h - 178, f"Venta #{oid}"[:48])
+        c.drawCentredString(w / 2, h - 194, f"Envío {ship or '-'}"[:48])
+        c.setFont("Helvetica-Bold", 17)
+        c.drawCentredString(w / 2, h - 240, "NO ARMAR")
+        c.drawCentredString(w / 2, h - 262, "NO DESPACHAR")
+        c.setFont("Helvetica-Bold", 12)
+        c.drawCentredString(w / 2, h - 292, "devolver los productos")
+        c.setFont("Helvetica", 8)
+        c.drawCentredString(w / 2, 24, f"Venta #{oid} · Envío {ship or '-'} · Logibot"[:80])
+        c.showPage()
+        c.save()
+        return buf.getvalue()
+    except Exception as e:
+        logger.error(f"[GUARDADA] no se pudo armar la hoja de aviso #{oid}: {e}")
+        return None
+
+
 @app.route("/api/etiqueta/<order_id>/guardada", methods=["GET","POST"])
 def api_etiqueta_guardada(order_id):
-    """Sirve el PDF guardado en /data/etiquetas/."""
+    """Sirve el PDF guardado en /data/etiquetas/. Para la app (X-API-Key o token) es además el CANDADO:
+    un envío 'confirmada' como ya impreso (aunque se le haya sumado una orden) recibe una hoja de aviso en
+    lugar de la etiqueta, salvo con un token de reimpresión del supervisor. GUARDADA_YA_IMPRESA=servir lo
+    desactiva (solo log)."""
     order_id = str(order_id).strip()
     if not _oid_ok(order_id):
         return jsonify({"ok": False, "msg": "Número de venta inválido."}), 400
@@ -4538,9 +5108,100 @@ def api_etiqueta_guardada(order_id):
         return f"Etiqueta #{order_id} no encontrada en el servidor", 404
     with open(pdf_path, "rb") as f:
         pdf = f.read()
-    return Response(pdf, status=200, mimetype="application/pdf",
+    real = Response(pdf, status=200, mimetype="application/pdf",
                     headers={"Content-Disposition":
                              f"inline; filename=etiqueta_{order_id}.pdf"})
+    if not _es_llamada_app():
+        return real                     # panel web: igual que siempre, sin registrar
+    try:
+        ship_q = str(request.args.get("ship", "") or "").strip()
+        if not _oid_ok(ship_q):
+            ship_q = ""
+        ctx = _candado_entrega(order_id, ship_q, "[GUARDADA]")
+        if ctx.get("respuesta") is not None:
+            return ctx["respuesta"]
+        reg = ctx.get("reg")
+        lote_id, usuario, ver = ctx["lote_id"], ctx["usuario"], ctx["ver"]
+        fuente = "reimpresion" if ctx.get("dtok") else "guardada"
+        r = _impresas_registrar(order_id, ship_q, estado="entregada", fuente=fuente,
+                                usuario=usuario or (ctx.get("dtok") or {}).get("usuario", ""), lote_id=lote_id, ver=ver)
+        if reg is None:
+            logger.info(f"[GUARDADA] entrega #{order_id} envío {(r or {}).get('ship') or '-'} usuario {usuario or '-'} "
+                        f"ver {ver or '-'} lote {lote_id or '-'}")
+        elif reg.get("estado") != "confirmada":
+            logger.warning(f"[GUARDADA] 2ª entrega sin confirmar #{order_id} envío {ctx['ship'] or '-'} usuario {usuario or '-'} "
+                           f"ver {ver or '-'} lote {lote_id or '-'} (1ª {_hora_uy(reg.get('ts'))} lote {reg.get('lote_id') or '-'})")
+        _candado_real_entregado(order_id, ctx, r, "[GUARDADA]")
+        return real
+    except Exception as e:
+        logger.error(f"[GUARDADA] error en el control de ya impresa #{order_id}: {e} — se entrega la etiqueta")
+        return real
+
+
+@app.route("/api/etiqueta/<order_id>/reimpresion", methods=["POST"])
+@requiere_api_key
+def api_etiqueta_reimpresion(order_id):
+    """Reimpresión autorizada por el supervisor: valida el código en el servidor y devuelve un token de un
+    solo uso (2 min, ligado a la venta) para pedir la etiqueta real a /guardada o al botón de fila
+    (X-Reimpresion-Token). Límite: 8 fallos por IP y venta, y 20 por tienda, en 10 minutos."""
+    import hmac as _hm, secrets as _sc
+    order_id = str(order_id).strip()
+    if not _oid_ok(order_id):
+        return jsonify({"ok": False, "msg": "Número de venta inválido."}), 400
+    _tn_exigir_orden(order_id)
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        data = {}
+    codigo = str(data.get("codigo", "") or "").strip()
+    motivo = str(data.get("motivo", "") or "").strip()[:200]
+    lote_id = str(data.get("lote_id", "") or request.headers.get("X-Lote-Id", "") or "")[:80]
+    usuario = _tn().usuario or str(data.get("usuario", "") or "")[:60]
+    ver = str(request.headers.get("X-Client-Version", "") or "")[:30]
+    tienda = _tn().tid or "primaria"
+    ip = _login_ip()
+    clave_lim = "reimp:" + order_id
+    if _login_bloqueado(ip, clave_lim) or _reimp_tienda_bloqueada(tienda):
+        logger.warning(f"[REIMPRESION] rechazada #{order_id}: demasiados intentos (tienda {tienda} usuario "
+                       f"{usuario or '-'} ver {ver or '-'})")
+        return jsonify({"ok": False, "msg": "Demasiados intentos. Esperá unos minutos."}), 429
+    cod_cfg = str(_cargar_config_app().get("codigo_supervisor") or "").strip()
+    correcto = cod_cfg or "1234"
+    if not cod_cfg:
+        logger.warning(f"[REIMPRESION] codigo por defecto: la tienda {tienda} no configuró código de supervisor "
+                       f"(#{order_id}, usuario {usuario or '-'})")
+    if not codigo or not _hm.compare_digest(codigo.encode("utf-8"), correcto.encode("utf-8")):
+        _login_fallo(ip, clave_lim)
+        _reimp_tienda_fallo(tienda)
+        logger.warning(f"[REIMPRESION] rechazada #{order_id}: código incorrecto (tienda {tienda} usuario {usuario or '-'} "
+                       f"motivo '{motivo}' ver {ver or '-'})")
+        return jsonify({"ok": False, "msg": "Código de supervisor incorrecto."}), 403
+    tok = _sc.token_urlsafe(24)
+    exp = time.time() + 120
+    with _reimp_lock:
+        ahora = time.time()
+        for k in [k for k, v in _reimp_tokens.items() if v.get("exp", 0) < ahora]:
+            _reimp_tokens.pop(k, None)
+        _reimp_tokens[tok] = {"oid": order_id, "exp": exp, "usuario": usuario, "motivo": motivo,
+                              "lote_id": lote_id, "ver": ver}
+    reg = _impresa_info(order_id, log=False, estricto=True)
+    logger.warning(f"[REIMPRESION] autorizada #{order_id} envío {(reg or {}).get('ship') or '-'} usuario {usuario or '-'} "
+                   f"motivo '{motivo}' ver {ver or '-'} lote {lote_id or '-'} (estado {(reg or {}).get('estado') or 'sin registro'})")
+    return jsonify({"ok": True, "token": tok, "expira": int(exp), "expira_seg": 120})
+
+
+_reimp_fallos_tienda = {}
+
+
+def _reimp_tienda_bloqueada(tienda) -> bool:
+    ahora = time.time()
+    with _reimp_lock:
+        _reimp_fallos_tienda[tienda] = [t for t in _reimp_fallos_tienda.get(tienda, []) if ahora - t < 600]
+        return len(_reimp_fallos_tienda[tienda]) >= 20
+
+
+def _reimp_tienda_fallo(tienda):
+    with _reimp_lock:
+        _reimp_fallos_tienda.setdefault(tienda, []).append(time.time())
 
 
 @app.route("/api/etiqueta/<order_id>/descargar")
@@ -4837,6 +5498,13 @@ def chequear_impreso(order_id):
     order_id = str(order_id).strip()
     _tn_exigir_orden(order_id)
     impreso = False; fuente = None; ts = None
+    # registro de Logibot por venta, envío (?ship=) y órdenes del grupo (estricto: ve el envío ya impreso
+    # aunque se le haya sumado una orden → estado 'grupo_cambio', impreso false)
+    _ship_q = str(request.args.get("ship", "") or "").strip()
+    if not _oid_ok(_ship_q):
+        _ship_q = ""
+    reg = _impresa_info(order_id, _ship_q, estricto=True) if _oid_ok(order_id) else None
+    _gc = bool(reg and reg.get("estado") == "confirmada" and reg.get("grupo_cambio"))
     with _lock:
         for k in (order_id, str(order_id)):
             p = _pedidos_ml.get(k)
@@ -4846,8 +5514,8 @@ def chequear_impreso(order_id):
             impresas = _estado.get("etiquetas_impresas",[])
             if order_id in impresas or str(order_id) in impresas:
                 impreso = True; fuente = "etiquetas_impresas"
-        if not impreso and _impresa_ts(order_id):
-            impreso = True; fuente = "logibot"
+        if not impreso and reg and reg.get("estado") == "confirmada" and not _gc:
+            impreso = True; fuente = "logibot"; ts = reg.get("ts")
         if not impreso:
             # lo que avisan las PCs al imprimir (por lote): cuenta aunque el refresco de ML todavía no lo sepa
             for _c, _e in _estados_canal.items():
@@ -4857,16 +5525,82 @@ def chequear_impreso(order_id):
             cache = _etiquetas_cache.get(order_id) or _etiquetas_cache.get(str(order_id))
             if cache and cache.get("impreso"):
                 impreso = True; fuente = "etiquetas_cache"; ts = cache.get("impreso_ts","")
-    return jsonify({"ok": True, "order_id": order_id, "impreso": impreso, "fuente": fuente, "ts": ts})
+    # estado: 'confirmada' (impresa: bloquear) | 'entregada' (el servidor la entregó y no llegó la confirmación:
+    # impreso false, solo avisar) | None
+    # | 'grupo_cambio' (envío ya impreso al que se le sumó una orden: impreso false, solo con supervisor)
+    estado = "confirmada" if impreso else ("grupo_cambio" if _gc else ((reg or {}).get("estado") or None))
+    out = {"ok": True, "order_id": order_id, "impreso": impreso, "fuente": fuente, "ts": ts,
+           "estado": estado, "hora": _hora_uy(reg.get("ts")) if reg else None,
+           "usuario": (reg.get("usuario") or "") if reg else None,
+           "shipping_id": (reg.get("ship") or "") if reg else None}
+    if _gc and not impreso:
+        out["nuevas"] = list(reg.get("grupo_nuevas") or [])
+    return jsonify(out)
+
+
+def _tn_ship_ok(ship) -> bool:
+    """¿El envío es de la tienda de la llamada? Por su pedido o por su lote; desconocido: solo primaria."""
+    ship = str(ship or "")
+    with _lock:
+        for p in list(_pedidos_ml.values()):
+            if str(p.get("shipping_id") or "") == ship:
+                return _tn_pedido_ok(p)
+        for c, est in list(_estados_canal.items()):
+            for lp in list((est.get("pedidos") or {}).values()):
+                if isinstance(lp, dict) and str(lp.get("_shipping_id") or "") == ship:
+                    return _tn_clave_ok(c)
+    return not _tn().tid
+
+
+def _registrar_confirmada_de_request(order_id, fuente, clave_lote=None):
+    """La PC avisó que imprimió la etiqueta: registro 'confirmada'. Body opcional (4.1.40):
+    {shipping_id, orders, lote_id, usuario}; las apps viejas mandan solo canal/usuario/cuenta_id y el
+    envío y sus órdenes salen del pedido del lote (lo que se armó) o, si no está en ningún lote, solo la venta."""
+    try:
+        data = request.get_json(silent=True) or {}
+        if not isinstance(data, dict):
+            data = {}
+        orders = data.get("orders") if isinstance(data.get("orders"), list) else None
+        ship_body = str(data.get("shipping_id") or "").strip()
+        lote_id = str(data.get("lote_id") or request.headers.get("X-Lote-Id", "") or "")
+        ver = str(request.headers.get("X-Client-Version", "") or "")
+        usuario = _tn().usuario or str(data.get("usuario") or request.args.get("usuario", "") or "")
+        if clave_lote is None and (data.get("usuario") or data.get("canal")):
+            try:
+                clave_lote = _tn_clave(data.get("usuario", ""), data.get("cuenta_id", ""), data.get("canal", "default"))
+            except Exception:
+                clave_lote = None
+        # solo órdenes y envío de ESTA tienda (de su lista o de sus lotes); lo demás se ignora
+        if orders is not None:
+            _gl = _grupo_de_lote(order_id, clave_lote) or {}
+            _del_lote = set(_gl.get("orders") or [])
+            _ign = [str(o) for o in orders if str(o) not in _del_lote and not (_oid_ok(o) and _tn_orden_ok(o))]
+            orders = [o for o in orders if str(o) not in _ign]
+            if _ign:
+                logger.warning(f"[IMPRESAS] #{order_id}: órdenes ignoradas (no son de la tienda) {_ign[:5]}")
+        if ship_body and not (_oid_ok(ship_body) and _tn_ship_ok(ship_body)):
+            logger.warning(f"[IMPRESAS] #{order_id}: shipping_id {ship_body[:30]!r} ignorado (no es de la tienda)")
+            ship_body = ""
+        r = _impresas_registrar(order_id, ship=ship_body, orders=orders,
+                                estado="confirmada", fuente=fuente, usuario=usuario, lote_id=lote_id, ver=ver,
+                                cuenta=str(data.get("cuenta_id") or ""), clave_lote=clave_lote)
+        if r:
+            logger.info(f"[IMPRESAS] confirmada #{order_id} envío {r.get('ship') or '-'} órdenes {r.get('orders')} "
+                        f"por {r.get('usuario') or '-'} lote {r.get('lote_id') or '-'} ver {ver or '-'} ({fuente})")
+        return r
+    except Exception as e:
+        logger.error(f"[IMPRESAS] no se pudo registrar #{order_id}: {e}")
+        return None
 
 
 @app.route("/api/pedidos/marcar_impreso/<order_id>", methods=["POST"])
 @requiere_auth
 def marcar_impreso(order_id):
     _tn_exigir_orden(order_id)
-    _impresas_registrar(order_id)
+    _reg = _registrar_confirmada_de_request(order_id, "marcar_impreso")
+    _ocultar = _reg is None or _impresa_info(order_id, log=False) is not None
     with _lock:
-        if order_id in _pedidos_ml:
+        if order_id in _pedidos_ml and _ocultar:    # no si el envío tiene órdenes que no se armaron
             _pedidos_ml[order_id]["impreso"] = True
         borrado_kb = 0
         if order_id in _etiquetas_cache:
@@ -5306,11 +6040,12 @@ def fase2_marcar_impresa(order_id):
     est   = _get_estado(clave)
     nuevo_estado = "idle"
     _tn_exigir_orden(order_id)
-    _impresas_registrar(order_id)
+    _reg = _registrar_confirmada_de_request(order_id, "fase2", clave)
+    _ocultar = _reg is None or _impresa_info(order_id, log=False) is not None
     with _lock:
         if order_id not in est.get("etiquetas_impresas",[]):
             est.setdefault("etiquetas_impresas",[]).append(order_id)
-        if order_id in _pedidos_ml:
+        if order_id in _pedidos_ml and _ocultar:    # no si el envío tiene órdenes que no se armaron
             _pedidos_ml[order_id]["impreso"] = True
         _actualizar_sync_estado(clave)
         nuevo_estado = _sync_estado_canal.get(clave,"idle")
@@ -7075,121 +7810,162 @@ def _guardar_metricas_servidor(data: list):
         logger.error(f"[METRICAS] Error guardando: {e}")
 
 
+_VERIFICAR_TOPE_S = 12.0      # tope total de las consultas a ML en verificar-ahora (la app espera 25 s)
+
+
 @app.route("/api/pedidos/verificar-ahora", methods=["POST"])
 @requiere_api_key
 def api_verificar_ahora():
     """
-    Consulta ML EN EL MOMENTO para verificar el estado real de los pedidos.
-    Se usa antes de generar un lote para asegurar que los pedidos
-    están realmente pendientes y no fueron impresos por otra vía.
+    Se usa antes de generar un lote para sacar las ventas que ya no hay que imprimir.
 
-    Body: {"order_ids": ["2000017...", ...]}  (máx 30)
-    Devuelve el estado REAL desde ML, no desde memoria.
+    Body: {"order_ids": ["2000017...", ...] (máx 30),
+           "grupos": [{"order_id", "shipping_id", "orders": [...]}] (opcional, app 4.1.40)}
+    1) Registro de impresas de Logibot (sin llamar a ML): impreso:true "ya impresa por Logibot HH:MM (usuario)".
+    2) ML en el momento (tope ~12 s en total). Solo excluye (impreso:true) por motivos DEFINITIVOS: estado
+       final, retirado por ML o Flex 'printed'. Todo lo demás (ready_to_print, Colecta 'buffered', sin
+       substatus, error de ML, sin tiempo → sin_verificar_ml) queda impreso:false.
+    No toca _pedidos_ml.
     """
     data = request.get_json(silent=True) or {}
-    order_ids = data.get("order_ids", [])[:30]
+    if not isinstance(data, dict):
+        data = {}
+    order_ids = data.get("order_ids", [])
+    order_ids = order_ids[:30] if isinstance(order_ids, list) else []
 
     if not order_ids:
         return jsonify({"ok": False, "msg": "Sin order_ids"}), 400
 
+    grupos = {}
+    _gr = data.get("grupos")
+    for gr in (_gr[:60] if isinstance(_gr, list) else []):
+        if isinstance(gr, dict) and gr.get("order_id"):
+            grupos[str(gr.get("order_id")).strip()] = gr
+
+    FINS        = {"shipped", "delivered", "not_delivered", "cancelled"}
+    # Substatus que indican que ML ya retiró — aplica a ambos canales
+    YA_RETIRADO = ("ready_for_pickup", "in_packing_list", "in_hub",
+                   "picked_up", "in_pickup_list", "ready_for_pkl_creation",
+                   "ready_to_ship_wt_route")
+    FLEX_LOG    = ("self_service", "xd_drop_off", "drop_off", "turbo")
+    TOPE_S      = float(_VERIFICAR_TOPE_S)
+    t0 = time.time()
+
+    def _canal(log):
+        log = (log or "").lower()
+        return "flex" if log in FLEX_LOG else ("colecta" if log == "cross_docking" else "otro")
+
     resultados = {}
+    excluidas = sin_verificar = 0
     for oid in order_ids:
         oid = str(oid).strip()
+        if not _oid_ok(oid):
+            resultados[oid] = {"existe": False}
+            continue
+        gr = grupos.get(oid) or {}
         with _lock:
             ped = _pedidos_ml.get(oid)
-        if ped and not _tn_pedido_ok(ped):
-            ped = None
+            if ped is None:           # venta fundida en otro pedido del mismo envío
+                for _k, _p in _pedidos_ml.items():
+                    if oid in [str(x) for x in (_p.get("_orders_agrupadas") or [])]:
+                        ped = _p
+                        break
+        # orden de otra tienda: como siempre, sin datos del registro
+        if (ped is not None and not _tn_pedido_ok(ped)) or (ped is None and not _tn_orden_ok(oid)):
+            resultados[oid] = {"existe": False}
+            continue
+        ship = str((ped or {}).get("shipping_id") or "").strip()
+        if not ship:
+            _sg = str(gr.get("shipping_id") or "").strip()
+            ship = _sg if _oid_ok(_sg) and _tn_ship_ok(_sg) else ""
+        if isinstance(gr.get("orders"), list):
+            ords = [str(o) for o in gr["orders"][:50] if _oid_ok(o) and _tn_orden_ok(o)]
+        else:
+            ords = (ped or {}).get("_orders_agrupadas")
+
+        # 1) registro de Logibot: definitivo, sin preguntarle a ML
+        reg = _impresa_info(oid, ship, ords)
+        if reg and reg.get("estado") == "confirmada":
+            motivo = f"ya impresa por Logibot {_hora_uy(reg.get('ts'))}" + (
+                f" ({reg.get('usuario')})" if reg.get("usuario") else "")
+            resultados[oid] = {"existe": True, "impreso": True, "disponible": False, "motivo": motivo,
+                               "fuente": "logibot", "shipping_id": ship or reg.get("ship", ""),
+                               "canal": _canal((ped or {}).get("logistica")) if ped else "?",
+                               "status": (ped or {}).get("estado_envio", ""),
+                               "substatus": (ped or {}).get("substatus", ""),
+                               "impreso_por": reg.get("usuario", ""), "impreso_logibot": reg.get("ts")}
+            excluidas += 1
+            logger.info(f"[VERIFICAR] excluida {oid} {motivo}")
+            continue
+
         if not ped:
             resultados[oid] = {"existe": False}
             continue
-
-        ship_id = ped.get("shipping_id","")
-        cuenta  = ped.get("_cuenta","cuenta_0")
-        if not ship_id:
-            resultados[oid] = {"existe": True, "sin_shipping": True}
+        if not ship:
+            resultados[oid] = {"existe": True, "sin_shipping": True, "impreso": False}
+            continue
+        if time.time() - t0 > TOPE_S:
+            resultados[oid] = {"existe": True, "impreso": False, "disponible": True, "sin_verificar_ml": True,
+                               "canal": _canal(ped.get("logistica")),
+                               "motivo": "sin verificar con ML (se acabó el tiempo)"}
+            sin_verificar += 1
             continue
 
-        # Consultar ML directamente — dato fresco
+        cuenta = ped.get("_cuenta", "cuenta_0")
         try:
-            sd = _ml_get_cuenta(f"/shipments/{ship_id}", cuenta)
-            if not sd:
-                resultados[oid] = {"existe": True, "error": "sin respuesta ML"}
-                continue
-
-            status    = (sd.get("status","")    or "").lower()
-            substatus = (sd.get("substatus","") or "").lower()
-            logistica = ((sd.get("logistic") or {}).get("type","") or "").lower()
-
-            # ── Cálculo de disponibilidad según canal (doc oficial ML) ────
-            es_flex = logistica in ("self_service","xd_drop_off","drop_off","turbo")
-            es_col  = logistica in ("cross_docking",)
-            FINS    = {"shipped","delivered","not_delivered","cancelled"}
-            # Substatus que indican que ML ya retiró — aplica a ambos canales
-            YA_RETIRADO = ("ready_for_pickup","in_packing_list","in_hub",
-                           "picked_up","in_pickup_list","ready_for_pkl_creation",
-                           "ready_to_ship_wt_route")
-
-            # ══ REGLA OFICIAL ML — igual para Flex y Colecta ═══════════════
-            # Doc: solo status=ready_to_ship + substatus=ready_to_print
-            # permite descargar la etiqueta. Otro estado → not_printable_status
-            motivo = ""
-            if logistica not in ("self_service","xd_drop_off","drop_off",
-                                 "turbo","cross_docking"):
-                impreso = True
-                motivo  = f"logística no soportada: {logistica or 'desconocida'}"
-
-            elif status in FINS:
-                impreso = True
-                motivo  = f"estado final: {status}"
-
-            elif substatus in YA_RETIRADO:
-                impreso = True
-                motivo  = f"ML ya retiró: {substatus}"
-
-            elif substatus == "printed":
-                impreso = True
-                motivo  = "etiqueta ya impresa (no descargable)"
-
-            elif substatus == "buffered":
-                impreso = True
-                motivo  = "buffered: etiqueta no disponible todavía"
-
-            elif substatus == "ready_to_print" and status == "ready_to_ship":
-                impreso = False
-                canal_n = "Flex" if es_flex else "Colecta"
-                motivo  = f"{canal_n}: listo para imprimir ✓"
-
+            r = _ml_get_cuenta(f"/shipments/{ship}", cuenta)
+            cod = getattr(r, "status_code", None)
+            sd = None
+            if cod == 200:
+                try:
+                    sd = r.json()
+                except Exception:
+                    sd = None
+            if not isinstance(sd, dict):
+                resultados[oid] = {"existe": True, "impreso": False, "disponible": True, "sin_verificar_ml": True,
+                                   "canal": _canal(ped.get("logistica")),
+                                   "error": f"ML respondió {cod if cod is not None else 'sin respuesta'}"}
+                sin_verificar += 1
             else:
-                impreso = True
-                motivo  = (f"no imprimible: status={status or '?'} "
-                           f"substatus={substatus or '?'}")
-
-            # Actualizar memoria con el dato fresco
-            with _lock:
-                if oid in _pedidos_ml:
-                    _pedidos_ml[oid]["estado_envio"] = status
-                    _pedidos_ml[oid]["substatus"]    = substatus
-                    _pedidos_ml[oid]["logistica"]    = logistica
-                    _pedidos_ml[oid]["impreso"]      = impreso
-
-            resultados[oid] = {
-                "existe":       True,
-                "status":       status,
-                "substatus":    substatus,
-                "logistica":    logistica,
-                "canal":        "flex" if es_flex else ("colecta" if es_col else "otro"),
-                "impreso":      impreso,
-                "disponible":   not impreso,
-                "motivo":       motivo,
-            }
+                status    = (sd.get("status", "")    or "").lower()
+                substatus = (sd.get("substatus", "") or "").lower()
+                logistica = (((sd.get("logistic") or {}).get("type", "") or sd.get("logistic_type", "")
+                              or ped.get("logistica", "") or "")).lower()
+                es_flex = logistica in FLEX_LOG
+                if status in FINS:
+                    impreso, motivo = True, f"estado final: {status}"
+                elif substatus in YA_RETIRADO:
+                    impreso, motivo = True, f"ML ya retiró: {substatus}"
+                elif substatus == "printed" and es_flex:
+                    impreso, motivo = True, "Flex: etiqueta ya impresa (printed en ML)"
+                elif substatus == "ready_to_print" and status == "ready_to_ship":
+                    impreso, motivo = False, f"{'Flex' if es_flex else 'Colecta'}: listo para imprimir ✓"
+                else:
+                    impreso, motivo = False, (f"pendiente: status={status or '?'} "
+                                              f"substatus={substatus or '?'}")
+                resultados[oid] = {
+                    "existe":       True,
+                    "status":       status,
+                    "substatus":    substatus,
+                    "logistica":    logistica,
+                    "canal":        _canal(logistica),
+                    "impreso":      impreso,
+                    "disponible":   not impreso,
+                    "motivo":       motivo,
+                }
+                if impreso:
+                    excluidas += 1
+                    logger.info(f"[VERIFICAR] excluida {oid} {motivo}")
         except Exception as e:
-            resultados[oid] = {"existe": True, "error": str(e)[:100]}
+            resultados[oid] = {"existe": True, "impreso": False, "disponible": True, "sin_verificar_ml": True,
+                               "error": str(e)[:100]}
+            sin_verificar += 1
 
-        time.sleep(0.2)   # no saturar ML
+        time.sleep(0.1)   # no saturar ML
 
     n_disponibles = sum(1 for r in resultados.values() if r.get("disponible"))
-    logger.info(f"[VERIFICAR] {len(order_ids)} consultados → "
-                f"{n_disponibles} disponibles")
+    logger.info(f"[VERIFICAR] {len(order_ids)} consultados → {n_disponibles} disponibles, "
+                f"{excluidas} excluidas, {sin_verificar} sin verificar con ML ({time.time() - t0:.1f} s)")
 
     return jsonify({
         "ok": True,
@@ -7213,15 +7989,18 @@ def api_pedidos_estados():
     _hoy = _dt.datetime.now(_uy).date()
 
     with _lock:
-        pedidos = [
-            {
+        pares = [
+            ({
                 "order_id":    k,
                 "impreso":     v.get("impreso", False),
                 "substatus":   v.get("substatus",""),
                 "estado_envio":v.get("estado_envio",""),
-            }
+            }, {"order_id": k, "shipping_id": v.get("shipping_id", ""),
+                "_orders_agrupadas": list(v.get("_orders_agrupadas") or [])})
             for k, v in _pv_items()
         ]
+    # ventas ya impresas por Logibot: solo en la respuesta (nunca en _pedidos_ml)
+    pedidos = [_impresa_en_respuesta(clave, base=e) for e, clave in pares]
     return jsonify({"ok": True, "pedidos": pedidos,
                     "ts": _dt.datetime.now(_dt.timezone(_dt.timedelta(hours=-3))).strftime("%H:%M:%S")})
 

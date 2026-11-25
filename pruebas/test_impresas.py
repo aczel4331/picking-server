@@ -164,14 +164,16 @@ srv = http.server.HTTPServer(("127.0.0.1", 5141), H); threading.Thread(target=sr
 _url = A.RAILWAY_URL; A.RAILWAY_URL = "http://127.0.0.1:5141"
 app2 = nueva_app(); del app2._reportar_impresa
 app2.pedidos[7] = ped(7, {"X": 1}, "2000019552279698")
+app2.pedidos[7].update(_shipping_id="44777", _orders=["2000019552279698", "2000019552279699"])   # envío de 2 órdenes
 app2._reportar_impresa(7)
 for _ in range(40):
     if recib: break
     time.sleep(0.1)
 A.RAILWAY_URL = _url; srv.shutdown()
 r = recib[0] if recib else ("", {}, None)
-check("POST /api/fase2/marcar-impresa/<venta> con usuario, cuenta y canal del lote",
-      r[0] == "/api/fase2/marcar-impresa/2000019552279698" and r[1] == {"canal": "flex", "usuario": "daniel", "cuenta_id": "cuenta_2"}, r)
+check("POST /api/fase2/marcar-impresa/<venta> con usuario, cuenta y canal del lote, y (4.1.40) el envío, sus órdenes y el lote",
+      r[0] == "/api/fase2/marcar-impresa/2000019552279698" and r[1] == {"canal": "flex", "usuario": "daniel", "cuenta_id": "cuenta_2",
+      "shipping_id": "44777", "orders": ["2000019552279698", "2000019552279699"], "lote_id": "L1"}, r)
 check("…con credencial", bool(r[2]), r[2])
 
 print("7) servidor: el control 'ya impresa' ve lo que avisó cualquier PC del lote")

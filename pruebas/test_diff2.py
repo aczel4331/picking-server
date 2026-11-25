@@ -81,6 +81,14 @@ def correr(nombre):
 
 
 a, b = correr("viejo"), correr("nuevo")
+# Campos que el servidor AGREGA a propósito (candado de impresión 24/11): solo se aceptan si el viejo no los
+# tenía y en esa ruta; cualquier cambio en un campo que ya existía sigue contando como diferencia.
+AGREGADOS = {"/api/pedidos/impreso/": {"estado", "hora", "shipping_id", "usuario"}}
+for k in a:
+    for ruta, campos in AGREGADOS.items():
+        if ruta in k and isinstance(b[k][1], dict) and isinstance(a[k][1], dict):
+            nb = {kk: vv for kk, vv in b[k][1].items() if not (kk in campos and kk not in a[k][1])}
+            b[k] = (b[k][0], nb) + tuple(b[k][2:])
 dif = 0
 for k in a:
     if a[k] != b[k]:

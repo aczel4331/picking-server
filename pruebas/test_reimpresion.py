@@ -49,15 +49,18 @@ e = C.get("/api/estado?usuario=francisco&cuenta_id=cuenta_2&canal=flex", headers
 check("el lote nuevo vació su lista de impresas (como siempre)", OID not in (e.get("etiquetas_impresas") or []), e.get("etiquetas_impresas"))
 d = C.get(f"/api/pedidos/impreso/{OID}", headers=K).get_json()
 check("…pero el control 'ya impresa' la sigue viendo", d.get("impreso") is True and d.get("fuente") == "logibot", d)
-check("el registro quedó en disco", OID in json.load(open(os.path.join(DATA, "impresas_logibot.json"), encoding="utf-8")))
+_disco = json.load(open(os.path.join(DATA, "impresas_logibot.json"), encoding="utf-8"))
+check("el registro quedó en disco (v2, por envío)", _disco.get("v") == 2 and any(
+      OID in (r.get("orders") or []) and r.get("estado") == "confirmada" for r in _disco["registros"].values()), _disco)
 S._impresas_logibot.clear(); S._impresas_cargar()
 check("…y sobrevive a un reinicio del servidor", bool(pedidos()[OID].get("impreso_logibot")))
-S._impresas_logibot[OID] = time.time() - 4 * 86400
-check("pasados 3 días deja de contar (para entonces ML ya la marcó)", not pedidos()[OID].get("impreso_logibot"))
-S._impresas_logibot[OID] = time.time()
+_rid = S._impresa_info(OID)["rid"]
+S._impresas_logibot[_rid]["ts"] = time.time() - 8 * 86400
+check("pasados 7 días deja de contar (para entonces ML ya la marcó)", not pedidos()[OID].get("impreso_logibot"))
+S._impresas_logibot[_rid]["ts"] = time.time()
 r = C.post("/api/pedidos/marcar_impreso/" + OTRA, headers=K)
 check("marcar_impreso (otra ruta) también registra", bool(pedidos()[OTRA].get("impreso_logibot")), r.status_code)
-S._impresas_logibot.pop(OTRA, None)
+S._impresas_logibot.pop((S._impresa_info(OTRA) or {}).get("rid"), None); S._impresas_reindexar()
 
 print("2) app: la lista de Pedidos ML y el lote nuevo la dejan afuera")
 A._dir_datos_usuario = lambda: DATA          # el registro local va a la carpeta de prueba, no al proyecto
@@ -77,8 +80,10 @@ check("…y queda marcada en su lista de Pedidos ML", bool(app._ml_pedidos[OID].
 check("el registro local va a la carpeta de datos", os.path.exists(os.path.join(DATA, "impresas_recientes.json")))
 app2 = Fake()
 check("…y sobrevive a reabrir la app", not app2._ml_en_scope(venta(OID, "2557"), "flex", True))
-app2._impresas_locales()[OID] = time.time() - 4 * 86400
-check("pasados 3 días deja de contar", app2._ml_en_scope(venta(OID, "2557"), "flex", True))
+app2._impresas_locales()[OID]["ts"] = time.time() - 6 * 86400
+check("(4.1.40) a los 6 días todavía cuenta", not app2._ml_en_scope(venta(OID, "2557"), "flex", True))
+app2._impresas_locales()[OID]["ts"] = time.time() - 8 * 86400
+check("pasados 7 días deja de contar (4.1.40: antes 3)", app2._ml_en_scope(venta(OID, "2557"), "flex", True))
 check("una venta impresa que ML ya marcó 'printed' sigue afuera (como siempre)",
       not app._ml_en_scope(dict(venta(OTRA, "6986"), substatus="printed"), "flex", True))
 
