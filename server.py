@@ -3375,6 +3375,10 @@ def _impresa_en_respuesta(p, base=None, oid=None):
                       log=False, estricto=True)
     src = p if base is None else base
     if not r:
+        if src.get("impreso") and _etiqueta_descargada_sin_imprimir(dict(p, impreso=True, **{
+                k: src[k] for k in ("substatus", "estado_envio") if k in src})):
+            return dict(src, impreso=False, substatus="ready_to_print", substatus_ml="printed",
+                        etiqueta_descargada=True)
         return src
     q = dict(src)
     if r.get("estado") == "confirmada" and r.get("grupo_cambio"):
@@ -3386,6 +3390,9 @@ def _impresa_en_respuesta(p, base=None, oid=None):
                  impreso_logibot=r.get("ts"), impreso_por=r.get("usuario", ""), impreso_estado="confirmada")
     else:
         q.update(impreso_estado="entregada", impreso_logibot=r.get("ts"))
+        if src.get("impreso") and _etiqueta_descargada_sin_imprimir(dict(p, impreso=True, **{
+                k: src[k] for k in ("substatus", "estado_envio") if k in src})):
+            q.update(impreso=False, substatus="ready_to_print", substatus_ml="printed", etiqueta_descargada=True)
     return q
 
 
@@ -5505,10 +5512,15 @@ def chequear_impreso(order_id):
         _ship_q = ""
     reg = _impresa_info(order_id, _ship_q, estricto=True) if _oid_ok(order_id) else None
     _gc = bool(reg and reg.get("estado") == "confirmada" and reg.get("grupo_cambio"))
+    ml_printed = False
     with _lock:
         for k in (order_id, str(order_id)):
             p = _pedidos_ml.get(k)
             if p and p.get("impreso"):
+                if _solo_etiqueta_descargada(p) and _etiqueta_bajada_por_logibot(
+                        order_id, p.get("_orders_agrupadas")):
+                    ml_printed = True   # ML dice 'printed' porque se bajó la etiqueta: no prueba que se imprimió
+                    continue
                 impreso = True; fuente = "pedidos_ml"; ts = p.get("impreso_ts",""); break
         if not impreso and not _tn().tid:
             impresas = _estado.get("etiquetas_impresas",[])
@@ -5535,7 +5547,66 @@ def chequear_impreso(order_id):
            "shipping_id": (reg.get("ship") or "") if reg else None}
     if _gc and not impreso:
         out["nuevas"] = list(reg.get("grupo_nuevas") or [])
+    if ml_printed and not impreso:
+        out["ml_printed"] = True
+        logger.info(f"[IMPRESO?] #{order_id}: ML la marca 'printed' (etiqueta descargada) y Logibot no la "
+                    f"registró impresa → no se bloquea")
     return jsonify(out)
+
+
+def _solo_etiqueta_descargada(p) -> bool:
+    """Flex con substatus 'printed' y sin estado final: ML la pasa a 'printed' apenas se DESCARGA la etiqueta
+    (la pre-descarga de Fase 2 lo hace con todo el lote), así que eso solo no prueba que se imprimió."""
+    st = str(p.get("estado_envio") or p.get("shipping_status") or "").lower()
+    if st in ("shipped", "delivered", "not_delivered", "cancelled"):
+        return False
+    sub = str(p.get("substatus_ml") or p.get("substatus") or "").lower()
+    return sub == "printed" and p.get("logistica") in ("self_service", "xd_drop_off", "drop_off")
+
+
+def _etiqueta_bajada_por_logibot(oid, orders=None) -> bool:
+    """¿Logibot descargó de ML la etiqueta de esta venta (o de alguna orden de su envío)? Queda en /data/etiquetas."""
+    for o in [oid] + list(orders or []):
+        o = re.sub(r"[^0-9A-Za-z_-]", "", str(o or ""))
+        if o and os.path.exists(os.path.join(ETIQUETAS_DIR, f"{o}.pdf")):
+            return True
+    return False
+
+
+def _en_lote_de_otro(oid, ship="", orders=None, usuario="") -> bool:
+    """¿La venta está en un lote cargado de esta tienda que NO es del `usuario`? (sin usuario: cualquier lote)"""
+    ords = {str(o) for o in (orders or []) if o} | {str(oid or "")}
+    ords.discard("")
+    ship = str(ship or "")
+    suf = (":" + usuario.strip().lower()) if usuario and usuario.strip() else None
+    with _lock:
+        for c, est in list(_estados_canal.items()):
+            if not _tn_clave_ok(c) or (suf and str(c).lower().endswith(suf)):
+                continue
+            for lp in list((est.get("pedidos") or {}).values()):
+                if not isinstance(lp, dict):
+                    continue
+                lo = set(_impresas_lista(lp.get("_orders"))) | {str(lp.get("_order_id") or "")}
+                if (lo & ords) or (ship and str(lp.get("_shipping_id") or "") == ship):
+                    return True
+    return False
+
+
+def _etiqueta_descargada_sin_imprimir(p, usuario=None) -> bool:
+    """Flex 'printed' en ML solo porque Logibot bajó la etiqueta (pre-descarga de Fase 2) y nadie la imprimió:
+    sin registro de impresa y fuera del lote de otro colector (un lote abandonado). Hay que mostrarla pendiente."""
+    if not p or not p.get("impreso") or not _solo_etiqueta_descargada(p):
+        return False
+    oid = str(p.get("order_id") or "")
+    ords = list(p.get("_orders_agrupadas") or [])
+    if not _etiqueta_bajada_por_logibot(oid, ords):
+        return False
+    r = _impresa_info(oid, p.get("shipping_id"), ords, resolver=False, log=False)
+    if r and r.get("estado") == "confirmada":
+        return False
+    if usuario is None:
+        usuario = _tn().usuario or ""
+    return not _en_lote_de_otro(oid, p.get("shipping_id"), ords, usuario)
 
 
 def _tn_ship_ok(ship) -> bool:
@@ -7936,6 +8007,10 @@ def api_verificar_ahora():
                     impreso, motivo = True, f"estado final: {status}"
                 elif substatus in YA_RETIRADO:
                     impreso, motivo = True, f"ML ya retiró: {substatus}"
+                elif substatus == "printed" and es_flex and _etiqueta_descargada_sin_imprimir(
+                        dict(ped, impreso=True, substatus="printed", estado_envio=status, logistica=logistica)):
+                    impreso, motivo = False, "Flex: etiqueta descargada por Logibot y sin imprimir (lote abandonado) ✓"
+                    logger.info(f"[VERIFICAR] {oid}: printed en ML solo por la descarga de Logibot → disponible")
                 elif substatus == "printed" and es_flex:
                     impreso, motivo = True, "Flex: etiqueta ya impresa (printed en ML)"
                 elif substatus == "ready_to_print" and status == "ready_to_ship":
@@ -7995,7 +8070,7 @@ def api_pedidos_estados():
                 "impreso":     v.get("impreso", False),
                 "substatus":   v.get("substatus",""),
                 "estado_envio":v.get("estado_envio",""),
-            }, {"order_id": k, "shipping_id": v.get("shipping_id", ""),
+            }, {"order_id": k, "shipping_id": v.get("shipping_id", ""), "logistica": v.get("logistica", ""),
                 "_orders_agrupadas": list(v.get("_orders_agrupadas") or [])})
             for k, v in _pv_items()
         ]

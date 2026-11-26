@@ -547,4 +547,64 @@ check("marcar-impresa sigue anotándola en etiquetas_impresas del lote", LZ in (
 check("…y respondiendo como siempre", C.post(f"/api/fase2/marcar-impresa/{LZ}", json=ID).get_json().get("ok") is True)
 check("el registro en disco no tiene la clave del servidor", "everest2024" not in open(os.path.join(DATA, "impresas_logibot.json"), encoding="utf-8").read())
 
+# ═════════════════════════════════════════════════════════════════════════════════════════════════
+print("9) (26/11) ML marca 'printed' una venta Flex porque se DESCARGÓ la etiqueta (pre-descarga de Fase 2)")
+PD, SPD = "2000019797692626", "48640000001"
+S._pedidos_ml[PD] = dict(venta(PD, SPD, sub="printed"), impreso=True)     # como la deja el refresco de ML
+pdf_real(PD)                                                              # Logibot la bajó (pre-descarga)
+d = C.get(f"/api/pedidos/impreso/{PD}", headers=K).get_json()
+check("sin registro de Logibot: NO cuenta como impresa (era el falso 'ya impresa por otra PC')", d.get("impreso") is False, d)
+check("…sin estado (la app imprime normal) y con la pista ml_printed", d.get("estado") is None and d.get("ml_printed") is True, d)
+check("…y queda en el log del servidor", hay_log(f"[IMPRESO?] #{PD}"))
+C.post(f"/api/fase2/marcar-impresa/{PD}", json=ID)
+d = C.get(f"/api/pedidos/impreso/{PD}", headers=K).get_json()
+check("cuando Logibot la imprime: impresa (registro), con hora y usuario", d.get("impreso") is True and d.get("fuente") == "logibot"
+      and bool(d.get("hora")) and bool(d.get("usuario")), d)
+PE = "2000019797692627"
+S._pedidos_ml[PE] = dict(venta(PE, "48640000002", sub="picked_up"), impreso=True); pdf_real(PE)
+check("Flex ya retirada por el repartidor (picked_up): sigue contando como impresa",
+      C.get(f"/api/pedidos/impreso/{PE}", headers=K).get_json().get("impreso") is True)
+PF = "2000019797692628"
+S._pedidos_ml[PF] = dict(venta(PF, "48640000003", sub="printed"), impreso=True, estado_envio="shipped"); pdf_real(PF)
+check("Flex despachada (estado final): sigue contando como impresa",
+      C.get(f"/api/pedidos/impreso/{PF}", headers=K).get_json().get("impreso") is True)
+PG = "2000019797692629"
+S._pedidos_ml[PG] = dict(venta(PG, "48640000004", sub="printed"), impreso=True)    # Logibot NO la bajó
+check("Flex 'printed' cuya etiqueta NO bajó Logibot (la imprimieron por fuera): sigue avisando",
+      C.get(f"/api/pedidos/impreso/{PG}", headers=K).get_json().get("impreso") is True)
+
+# ═════════════════════════════════════════════════════════════════════════════════════════════════
+print("10) (26/11) lote abandonado después de la pre-descarga: sus ventas Flex vuelven a la lista")
+LA1, SA1 = "2000019798000001", "48650000001"
+S._pedidos_ml[LA1] = dict(venta(LA1, SA1, sub="printed"), impreso=True); pdf_real(LA1)
+ML[SA1] = R(200, {"status": "ready_to_ship", "substatus": "printed", "logistic": {"type": "self_service"}})
+C.post("/api/subir_estado", headers=K, json=lote("LAB1", {}, {"1": {"_order_id": LA1, "_shipping_id": SA1,
+       "_orders": [LA1], "_cuenta": "cuenta_2"}}))
+check("mientras está en un lote cargado: sigue oculta (impresa) en la lista", pedidos()[LA1].get("impreso") is True)
+check("…y en /estados", estados()[LA1].get("impreso") is True)
+C.post("/api/subir_estado", headers=K, json=lote("LAB2", {}))            # el colector arranca otro lote
+p = pedidos()[LA1]
+check("lote reemplazado: la lista la muestra PENDIENTE (ready_to_print)", p.get("impreso") is False
+      and p.get("substatus") == "ready_to_print" and p.get("substatus_ml") == "printed" and p.get("etiqueta_descargada") is True, p)
+check("…/estados también", estados()[LA1].get("impreso") is False and estados()[LA1].get("substatus") == "ready_to_print", estados()[LA1])
+check("…sin tocar _pedidos_ml", S._pedidos_ml[LA1].get("impreso") is True and S._pedidos_ml[LA1].get("substatus") == "printed")
+cod, d = verificar([LA1])
+check("verificar-ahora la deja disponible para el lote nuevo", d.get("resultados", {}).get(LA1, {}).get("disponible") is True, d)
+_otro = dict(lote("LOTRO", {}, {"1": {"_order_id": LA1, "_shipping_id": SA1, "_orders": [LA1], "_cuenta": "cuenta_2"}}), usuario="deliana")
+C.post("/api/subir_estado", headers=K, json=_otro)
+check("si está en el lote de OTRO colector: oculta otra vez", pedidos()[LA1].get("impreso") is True)
+cod, d = verificar([LA1])
+check("…y verificar-ahora la excluye", d.get("resultados", {}).get(LA1, {}).get("impreso") is True, d)
+C.post("/api/subir_estado", headers=K, json=dict(lote("LOTRO2", {}), usuario="deliana"))
+C.post(f"/api/fase2/marcar-impresa/{LA1}", json=ID)
+check("una vez impresa por Logibot: oculta para siempre (registro)", pedidos()[LA1].get("impreso") is True)
+cod, d = verificar([LA1])
+check("…y verificar-ahora la excluye por el registro", "Logibot" in d.get("resultados", {}).get(LA1, {}).get("motivo", ""), d)
+LA2, SA2 = "2000019798000002", "48650000002"
+S._pedidos_ml[LA2] = dict(venta(LA2, SA2, sub="printed"), impreso=True)            # Logibot no la bajó
+ML[SA2] = R(200, {"status": "ready_to_ship", "substatus": "printed", "logistic": {"type": "self_service"}})
+check("Flex 'printed' que Logibot nunca descargó: sigue oculta (como siempre)", pedidos()[LA2].get("impreso") is True)
+cod, d = verificar([LA2])
+check("…y verificar-ahora la sigue excluyendo", d.get("resultados", {}).get(LA2, {}).get("impreso") is True, d)
+
 print(f"\nRESULTADO candado: {ok} ok, {fa} fallas"); sys.exit(1 if fa else 0)
