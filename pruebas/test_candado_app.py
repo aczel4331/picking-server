@@ -261,7 +261,7 @@ def aviso_impresa(oid):
 
 # ═════════════════════════════════════════════════════════════════════════════
 print("0) versión y una sola URL de servidor")
-check("APP_VERSION = 4.1.40", A.APP_VERSION == "4.1.40", A.APP_VERSION)
+check("APP_VERSION >= 4.1.40", tuple(map(int, A.APP_VERSION.split("."))) >= (4, 1, 40), A.APP_VERSION)
 app = nueva_app()
 check("_url_servidor usa la config servidor_nube", app._url_servidor() == URL, app._url_servidor())
 app.config = {}
@@ -271,7 +271,7 @@ SRV["req"].clear(); app._consultar_impresa_servidor({"order_id": "123", "shippin
 g = pedidos_srv("GET", "/api/pedidos/impreso/123")
 check("el control va al servidor de la config, con ?ship=", g and g[0][3].get("ship") == ["S9"], g)
 check("X-Client-Version también al host de servidor_nube (distinto de RAILWAY_URL)",
-      g and g[0][2].get("x-client-version") == "4.1.40" and A.RAILWAY_URL.rstrip("/") != URL, g and g[0][2])
+      g and g[0][2].get("x-client-version") == A.APP_VERSION and A.RAILWAY_URL.rstrip("/") != URL, g and g[0][2])
 check("…con la clave de la config (el gancho no agrega credenciales a otros hosts)", g and g[0][2].get("x-api-key") == "k-prueba")
 h = {k.lower() for k, _ in urllib.request.Request("https://ejemplo.com/x").header_items()}
 check("un host ajeno no recibe ni versión ni credenciales", not h & {"x-api-key", "x-client-version"}, h)

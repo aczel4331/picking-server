@@ -278,6 +278,24 @@ def _estado_vacio():
     }
 
 
+def _lote_contenido_en(grupos_in, grupos_srv) -> bool:
+    """¿El lote subido es MÁS CHICO que el vigente (cada SKU con req <= y al menos uno menos o faltante)?
+    Así se reconoce la copia vieja de antes de "Agregar al lote" (y no un lote que volvió a crecer)."""
+    def _req(gr):
+        out = {}
+        for g in gr or []:
+            for it in (g or {}).get("items", []) or []:
+                try:
+                    out[str(it.get("sku", ""))] = out.get(str(it.get("sku", "")), 0) + int(it.get("req", 0) or 0)
+                except (TypeError, ValueError):
+                    pass
+        return out
+    a, b = _req(grupos_in), _req(grupos_srv)
+    if not a or not b:
+        return False
+    return all(q <= b.get(k, 0) for k, q in a.items()) and a != b
+
+
 def _bump_rev(est):
     """Incrementa la revisión de colecta del lote (llamar con _lock tomado). Nunca baja de _REV_BASE."""
     try:
@@ -5781,6 +5799,27 @@ def subir_estado():
             or (not _lote_id_in and est.get("total_skus",0) != data.get("total_skus",0))
         )
 
+        # Copia vieja del MISMO lote (otra ventana u otra PC con el lote de antes de "Agregar al lote"):
+        # su contenido es una versión anterior que ya fue reemplazada. Se rechaza entera (grupos, colecta y
+        # fase): si no, el lote alterna entre las dos versiones y la copia vieja lo pasa sola a Fase 2.
+        _firmas_viejas = est.get("_firmas_previas") if isinstance(est.get("_firmas_previas"), list) else []
+        # 4.1.41+: cada ventana de Logibot manda su 'instancia'. Una ventana que ya subió la versión
+        # vigente del lote la conoce: si vuelve al contenido anterior es a propósito (p. ej. suspendió
+        # justo el pedido que había agregado) y NO se rechaza.
+        _inst = str(data.get("instancia") or "")[:64]
+        _inst_vig = est.get("_inst_firma") if isinstance(est.get("_inst_firma"), list) else []
+        if (not es_lote_nuevo and _lote_id_in and _firma and data.get("grupos")
+                and not (_inst and _inst in _inst_vig)
+                and _firma != est.get("_firma_lote") and _firma in _firmas_viejas
+                and _lote_contenido_en(data.get("grupos"), est.get("grupos"))):
+            logger.warning(f"[LOTE] '{clave}': subida RECHAZADA — versión vieja del lote {_lote_id_in} "
+                           f"({data.get('total_skus',0)} SKUs, fase {data.get('fase')}); el lote vigente tiene "
+                           f"{est.get('total_skus',0)} SKUs. ¿Logibot abierto dos veces o en dos PCs?")
+            return jsonify({"ok": False, "lote_desactualizado": True, "lote_id": est.get("lote_id", ""),
+                            "total_skus": est.get("total_skus", 0), "rev": int(est.get("rev", 0) or 0),
+                            "msg": "Este lote se modificó en otra ventana o PC (se agregaron pedidos). "
+                                   "Cerrá esta ventana de Logibot y usá la que tiene el lote actualizado."})
+
         _colecta_in = _colecta_limpia(data.get("colecta"))   # se procesa aparte del update()
         _colecta_antes = dict(est.get("colecta") or {})
         _rev_srv = int(est.get("rev", 0) or 0)
@@ -5830,6 +5869,8 @@ def subir_estado():
             est["ultimos_scans"]    = []
             est["_colecta_prev"]    = {}
             est["_firma_lote"]      = _firma
+            est["_firmas_previas"]  = []
+            est["_inst_firma"]      = [_inst] if _inst else []
             est["lote_id"]          = _lote_id_in or f"{clave}_{int(_t_lid.time())}_{_firma[:6]}"
             if _reanuda and _colecta_in and _lote_id_in:
                 # La PC RETOMA una sesión guardada (mismo lote_id que ella generó) y el servidor ya no
@@ -5849,6 +5890,8 @@ def subir_estado():
             est["ultimos_scans"]    = []
             est["_colecta_prev"]    = {}
             est["_firma_lote"]      = ""
+            est["_firmas_previas"]  = []
+            est["_inst_firma"]      = []
             est["lote_id"]          = ""
             est["pedidos"]          = {}
             logger.info(f"[LOTE] '{clave}' (canal={canal}): lote vaciado — colecta limpiada")
@@ -5876,8 +5919,13 @@ def subir_estado():
                 logger.info(f"[SYNC] '{clave}': subida con base_rev={_base_rev} < rev={_rev_srv} — "
                             f"fusión por SKU (el servidor gana en {_gano_srv or 'ninguno'})")
             est["colecta"] = {k: v for k, v in _merged.items() if v > 0}
+            if _lote_crecio and est.get("_firma_lote"):
+                est["_firmas_previas"] = (_firmas_viejas + [est["_firma_lote"]])[-20:]
             if _firma and (not est.get("_firma_lote") or _lote_crecio):
                 est["_firma_lote"] = _firma
+                est["_inst_firma"] = [_inst] if _inst else []
+            elif _inst and _firma and _firma == est.get("_firma_lote") and _inst not in _inst_vig:
+                est["_inst_firma"] = (_inst_vig + [_inst])[-10:]
             if _lote_crecio:
                 est["colecta_completa"] = _todo_completo(data.get("grupos", []), est["colecta"])
                 logger.info(f"[LOTE] '{clave}': el lote creció (Agregar al lote) — completitud recalculada: "
@@ -6053,6 +6101,8 @@ def get_estado():
         estado = dict(est)
     estado["rev"] = int(estado.get("rev",0) or 0)
     estado.pop("sku_rev", None)          # interno: no viaja a los clientes
+    estado.pop("_firmas_previas", None)   # interno (versiones viejas del lote)
+    estado.pop("_inst_firma", None); estado.pop("instancia", None)   # internos
     estado.setdefault("lote_id", "")
     estado["cargado"] = bool(estado.get("cargado",False))
     estado.setdefault("canal", canal)
