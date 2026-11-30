@@ -284,7 +284,9 @@ def _lote_contenido_en(grupos_in, grupos_srv) -> bool:
     def _req(gr):
         out = {}
         for g in gr or []:
-            for it in (g or {}).get("items", []) or []:
+            for it in ((g if isinstance(g, dict) else {}).get("items", []) or []):
+                if not isinstance(it, dict):
+                    continue
                 try:
                     out[str(it.get("sku", ""))] = out.get(str(it.get("sku", "")), 0) + int(it.get("req", 0) or 0)
                 except (TypeError, ValueError):
@@ -5808,8 +5810,26 @@ def subir_estado():
         # justo el pedido que había agregado) y NO se rechaza.
         _inst = str(data.get("instancia") or "")[:64]
         _inst_vig = est.get("_inst_firma") if isinstance(est.get("_inst_firma"), list) else []
+        # Mismo usuario en DOS PCs, cada una con SU lote: antes cada subida de la otra PC era "lote NUEVO" y
+        # borraba la colecta (las dos se pisaban en bucle y se perdía lo buscado). Desde 4.1.41 un lote_id
+        # distinto solo reemplaza al vigente si es un lote RECIÉN GENERADO (lote_nuevo) o una sesión retomada.
+        _lid_srv = str(est.get("lote_id") or "")
+        if (es_lote_nuevo and _inst and _lote_id_in and data.get("grupos") and _lid_srv
+                and _lid_srv != _lote_id_in and est.get("grupos")
+                and data.get("lote_nuevo") is not True and data.get("reanudar") is not True):
+            logger.warning(f"[LOTE] '{clave}': subida RECHAZADA — lote {_lote_id_in} reemplazado por el lote "
+                           f"{_lid_srv} ({est.get('total_skus',0)} SKUs) generado en otra PC con el mismo usuario")
+            return jsonify({"ok": False, "lote_desactualizado": True, "motivo": "otro_lote",
+                            "lote_id": _lid_srv, "total_skus": est.get("total_skus", 0),
+                            "rev": int(est.get("rev", 0) or 0),
+                            "msg": "Con este usuario se generó OTRO lote en otra PC. Este lote ya no se sube: "
+                                   "seguí en esa PC, o generá un lote nuevo acá (reemplaza al de la otra PC)."})
+
+        # Solo para apps 4.1.41+ (mandan 'instancia'; las viejas ya no pueden abrirse dos veces en la misma
+        # PC y, sin instancia, no se distingue la copia vieja de "agregué y suspendí justo eso").
+        # Una ventana que RETOMA su sesión guardada (reanudar) tampoco se rechaza: lo suyo es lo real.
         if (not es_lote_nuevo and _lote_id_in and _firma and data.get("grupos")
-                and not (_inst and _inst in _inst_vig)
+                and _inst and _inst not in _inst_vig and data.get("reanudar") is not True
                 and _firma != est.get("_firma_lote") and _firma in _firmas_viejas
                 and _lote_contenido_en(data.get("grupos"), est.get("grupos"))):
             logger.warning(f"[LOTE] '{clave}': subida RECHAZADA — versión vieja del lote {_lote_id_in} "
@@ -6099,6 +6119,12 @@ def get_estado():
     est   = _estados_canal.get((clave or "default").lower().strip()) or _estado_vacio()
     with _lock:
         estado = dict(est)
+        if isinstance(estado.get("colecta"), dict):
+            estado["colecta"] = dict(estado["colecta"])     # escanear la modifica en paralelo
+        _canales_disp = {
+            c: {"cargado": e.get("cargado",False), "total_skus": e.get("total_skus",0), "fase": e.get("fase",1)}
+            for c, e in list(_estados_canal.items()) if _tn_clave_ok(c)
+        }
     estado["rev"] = int(estado.get("rev",0) or 0)
     estado.pop("sku_rev", None)          # interno: no viaja a los clientes
     estado.pop("_firmas_previas", None)   # interno (versiones viejas del lote)
@@ -6106,10 +6132,7 @@ def get_estado():
     estado.setdefault("lote_id", "")
     estado["cargado"] = bool(estado.get("cargado",False))
     estado.setdefault("canal", canal)
-    estado["canales_disponibles"] = {
-        c: {"cargado": e.get("cargado",False), "total_skus": e.get("total_skus",0), "fase": e.get("fase",1)}
-        for c, e in _estados_canal.items() if _tn_clave_ok(c)
-    }
+    estado["canales_disponibles"] = _canales_disp
     return jsonify(estado)
 
 
@@ -6188,7 +6211,7 @@ def escanear():
     sku   = _sku_canon(_crudo)
     canal = data.get("canal","default")
     clave = _tn_clave(data.get("usuario",""), data.get("cuenta_id",""), canal)
-    est   = _get_estado(clave)
+    est   = _estados_canal.get((clave or "default").lower().strip()) or _estado_vacio()   # sin lote: no crear baldes
     if not sku:
         return jsonify({"ok": False, "msg": "SKU vacio"})
     with _lock:
@@ -6255,7 +6278,7 @@ def reset_sku():
     sku   = _sku_canon(data.get("sku",""))
     canal = data.get("canal","default")
     clave = _tn_clave(data.get("usuario",""), data.get("cuenta_id",""), canal)
-    est   = _get_estado(clave)
+    est   = _estados_canal.get((clave or "default").lower().strip()) or _estado_vacio()   # sin lote: no crear baldes
     with _lock:
         col = est["colecta"]
         sku = sku if sku in col else next((k for k in col if _sku_canon(k) == sku), sku)
