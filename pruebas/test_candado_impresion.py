@@ -607,4 +607,41 @@ check("Flex 'printed' que Logibot nunca descargó: sigue oculta (como siempre)",
 cod, d = verificar([LA2])
 check("…y verificar-ahora la sigue excluyendo", d.get("resultados", {}).get(LA2, {}).get("impreso") is True, d)
 
+# ═════════════════════════════════════════════════════════════════════════════════════════════════
+print("11) (30/11, alejandro) Colecta: al bajar la etiqueta ML la pasa a 'ready_for_pickup' (no está retirada)")
+CA, SCA = "2000019893532730", "48683606891"                                  # la venta real del incidente
+S._pedidos_ml[CA] = dict(venta(CA, SCA, log="cross_docking", sub="ready_for_pickup"), impreso=True)
+pdf_real(CA)                                                                 # pre-descarga de Fase 2
+d = C.get(f"/api/pedidos/impreso/{CA}?ship={SCA}", headers=K).get_json()
+check("Colecta ready_for_pickup bajada por Logibot y sin registro: NO es 'ya impresa por otra PC'",
+      d.get("impreso") is False and d.get("estado") is None and d.get("ml_printed") is True, d)
+CP = "2000019893532731"
+S._pedidos_ml[CP] = dict(venta(CP, "48683606892", log="cross_docking", sub="printed"), impreso=True); pdf_real(CP)
+check("Colecta 'printed' bajada por Logibot: tampoco", C.get(f"/api/pedidos/impreso/{CP}", headers=K).get_json().get("impreso") is False)
+C.post(f"/api/fase2/marcar-impresa/{CA}", json=ID)
+d = C.get(f"/api/pedidos/impreso/{CA}?ship={SCA}", headers=K).get_json()
+check("cuando Logibot la imprime: impresa, con hora y usuario", d.get("impreso") is True and d.get("fuente") == "logibot"
+      and bool(d.get("usuario")), d)
+CB = "2000019893532732"
+S._pedidos_ml[CB] = dict(venta(CB, "48683606893", log="cross_docking", sub="ready_for_pickup"), impreso=True)
+check("Colecta ready_for_pickup que Logibot NO bajó (impresa por fuera): sigue avisando",
+      C.get(f"/api/pedidos/impreso/{CB}", headers=K).get_json().get("impreso") is True)
+CC = "2000019893532733"
+S._pedidos_ml[CC] = dict(venta(CC, "48683606894", log="cross_docking", sub="in_hub"), impreso=True); pdf_real(CC)
+check("Colecta ya en el centro de ML (in_hub): sigue contando como impresa",
+      C.get(f"/api/pedidos/impreso/{CC}", headers=K).get_json().get("impreso") is True)
+CD, SCD = "2000019893532734", "48683606895"
+S._pedidos_ml[CD] = dict(venta(CD, SCD, log="cross_docking", sub="ready_for_pickup"), impreso=True); pdf_real(CD)
+ML[SCD] = R(200, {"status": "ready_to_ship", "substatus": "ready_for_pickup", "logistic": {"type": "cross_docking"}})
+C.post("/api/subir_estado", headers=K, json=lote("LCO1", {}))
+p = pedidos()[CD]
+check("lista: vuelve PENDIENTE (no se pierde la venta)", p.get("impreso") is False and p.get("etiqueta_descargada") is True, p)
+cod, d = verificar([CD])
+check("verificar-ahora la deja disponible (antes: 'ML ya retiró')", d.get("resultados", {}).get(CD, {}).get("disponible") is True, d)
+CE, SCE = "2000019893532735", "48683606896"
+S._pedidos_ml[CE] = dict(venta(CE, SCE, log="cross_docking", sub="ready_for_pickup"), impreso=True)
+ML[SCE] = R(200, {"status": "ready_to_ship", "substatus": "ready_for_pickup", "logistic": {"type": "cross_docking"}})
+cod, d = verificar([CE])
+check("verificar-ahora: ready_for_pickup que Logibot no bajó sigue excluida", d.get("resultados", {}).get(CE, {}).get("impreso") is True, d)
+
 print(f"\nRESULTADO candado: {ok} ok, {fa} fallas"); sys.exit(1 if fa else 0)

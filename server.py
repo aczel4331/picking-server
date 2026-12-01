@@ -5581,7 +5581,12 @@ def _solo_etiqueta_descargada(p) -> bool:
     if st in ("shipped", "delivered", "not_delivered", "cancelled"):
         return False
     sub = str(p.get("substatus_ml") or p.get("substatus") or "").lower()
-    return sub == "printed" and p.get("logistica") in ("self_service", "xd_drop_off", "drop_off")
+    log = str(p.get("logistica") or "").lower()
+    if log in ("self_service", "xd_drop_off", "drop_off"):
+        return sub == "printed"
+    # Colecta (30/11, alejandro): al bajar la etiqueta ML la pasa a 'printed' y enseguida a 'ready_for_pickup'
+    # ("lista para que la retiren"; NO significa que ya la retiraron): tampoco prueba que se imprimió.
+    return log == "cross_docking" and sub in ("printed", "ready_for_pickup")
 
 
 def _etiqueta_bajada_por_logibot(oid, orders=None) -> bool:
@@ -8078,6 +8083,12 @@ def api_verificar_ahora():
                 es_flex = logistica in FLEX_LOG
                 if status in FINS:
                     impreso, motivo = True, f"estado final: {status}"
+                elif (logistica == "cross_docking" and substatus == "ready_for_pickup"
+                      and _etiqueta_descargada_sin_imprimir(
+                          dict(ped, impreso=True, substatus=substatus, estado_envio=status, logistica=logistica))):
+                    impreso, motivo = False, "Colecta: etiqueta descargada por Logibot y sin imprimir ✓"
+                    logger.info(f"[VERIFICAR] {oid}: ready_for_pickup en ML solo por la descarga de Logibot "
+                                f"→ disponible")
                 elif substatus in YA_RETIRADO:
                     impreso, motivo = True, f"ML ya retiró: {substatus}"
                 elif substatus == "printed" and es_flex and _etiqueta_descargada_sin_imprimir(
