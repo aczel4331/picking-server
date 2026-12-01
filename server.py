@@ -387,18 +387,21 @@ def _hora_uruguay():
     from datetime import timezone
     return datetime.now(timezone(timedelta(hours=-3)))
 
+# Fin de la jornada del depósito (minutos desde medianoche, hora UY). 01/12: el dueño confirmó que
+# trabajan hasta las 19:30; antes el descanso empezaba a las 19:00 y la lista quedaba hasta 15 min vieja.
+_FIN_JORNADA_MIN = 19 * 60 + 30
+
 def _en_modo_descanso() -> bool:
     """
-    True si estamos fuera del horario laboral (19:00 → 06:45 UY).
+    True si estamos fuera del horario laboral (19:30 → 06:45 UY).
     Durante el descanso el servidor reduce al mínimo el consumo:
     - No consulta ML
     - No sincroniza estados
     - No procesa métricas
     """
     ahora = _hora_uruguay()
-    hora  = ahora.hour
-    mins  = ahora.minute
-    return hora >= 19 or hora < 6 or (hora == 6 and mins < 45)
+    m = ahora.hour * 60 + ahora.minute
+    return m >= _FIN_JORNADA_MIN or m < 6 * 60 + 45
 
 
 def _sync_pausado() -> bool:
@@ -1298,7 +1301,33 @@ def _ml_get_all_orders():
 def _enriquecer_skus(pedidos):
     return _enriquecer_skus_cuenta(pedidos, "cuenta_0")
 
+_refresh_cuenta_locks = {}              # cuenta_id -> Lock: un solo refresco por cuenta a la vez
+_refresh_cuenta_locks_guard = threading.Lock()
+
+def _refresh_cuenta_lock(cuenta_id):
+    with _refresh_cuenta_locks_guard:
+        lk = _refresh_cuenta_locks.get(cuenta_id)
+        if lk is None:
+            lk = _refresh_cuenta_locks[cuenta_id] = threading.Lock()
+        return lk
+
 def _refresh_pedidos_worker_cuenta(cuenta_id, fecha_desde=None, fecha_hasta=None):
+    """Trae de ML la lista de esa cuenta y la reemplaza en _pedidos_ml.
+    01/12: varias PCs pedían /api/pedidos/refresh casi a la vez y corrían dos refrescos iguales en
+    paralelo (2 s de diferencia). Si ya hay uno en curso para la cuenta, el normal se descarta (el que
+    corre trae lo mismo); uno con rango de fechas propio espera su turno."""
+    lk = _refresh_cuenta_lock(cuenta_id)
+    if fecha_desde or fecha_hasta:
+        lk.acquire()
+    elif not lk.acquire(blocking=False):
+        logger.debug(f"[REFRESH] {cuenta_id}: ya hay un refresco en curso, se descarta el duplicado")
+        return
+    try:
+        _refresh_pedidos_worker_cuenta_impl(cuenta_id, fecha_desde, fecha_hasta)
+    finally:
+        lk.release()
+
+def _refresh_pedidos_worker_cuenta_impl(cuenta_id, fecha_desde=None, fecha_hasta=None):
     global _ultimo_refresh_pedidos
     if not _token_valido_cuenta(cuenta_id):
         return
@@ -1377,10 +1406,8 @@ def _intervalo_auto_refresh(ultima_duracion: float = 0.0) -> float:
     que tardó el último refresco (para no saturar a ML cuando hay muchos pedidos)."""
     ahora = _hora_uruguay()
     m = ahora.hour * 60 + ahora.minute
-    if 17 * 60 <= m < 18 * 60 + 30:
-        base = 60
-    elif 18 * 60 + 30 <= m < 19 * 60:
-        base = 300
+    if 17 * 60 <= m < _FIN_JORNADA_MIN:
+        base = 60       # corte Flex y cierre del día: hasta que termina la jornada (19:30)
     else:
         base = 180
     return max(base, 2 * ultima_duracion)
@@ -1389,13 +1416,13 @@ def _intervalo_auto_refresh(ultima_duracion: float = 0.0) -> float:
 def _auto_refresh_loop():
     """
     Refresca la lista completa de pedidos ML de forma automática (cada ~3 min; cada
-    60 s entre 17:00 y 18:30 UY por el corte Flex). Usa semáforo para evitar dos
-    refresh simultáneos que saturen Waitress.
+    60 s entre 17:00 y 19:30 UY por el corte Flex y el cierre del día). Usa semáforo
+    para evitar dos refresh simultáneos que saturen Waitress.
 
     NO se pausa por tener lotes activos: la lista de pedidos (_pedidos_ml) es
     independiente de los lotes en curso (_estados_canal), y pausarla hacía que los
     pedidos nuevos no aparecieran mientras alguien trabajaba un lote. Solo descansa
-    de 19:00 a 06:45.
+    de 19:30 a 06:45.
     """
     dur = 0.0
     while True:
@@ -1702,7 +1729,7 @@ def _sync_pedidos_ml_periodico():
     """
     Sincroniza estado de envíos con ML.
     - Horario laboral: cada 30s
-    - Modo descanso (19:00-06:45): cada 15 min
+    - Modo descanso (19:30-06:45): cada 15 min
     - No corre si hay un refresh completo en curso (_refresh_lock)
     """
     time.sleep(45)
@@ -1746,7 +1773,7 @@ def _sync_pedidos_ml_periodico():
             logger.error(f"[SYNC] Error: {e}")
         ciclo += 1
         # Horario activo (7-19 UY): cada 30s para detectar impresos rápido
-        # Modo descanso (19-6:45): cada 15 minutos — mínimo consumo Railway
+        # Modo descanso (19:30-6:45): cada 15 minutos — mínimo consumo Railway
         if _en_modo_descanso():
             time.sleep(900)   # 15 min en descanso
         else:

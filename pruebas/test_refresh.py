@@ -21,10 +21,43 @@ def a_las(h, m):
     return S._intervalo_auto_refresh()
 check("mañana (09:00): cada 3 min", a_las(9, 0) == 180)
 check("tarde (16:59): cada 3 min", a_las(16, 59) == 180)
-check("17:00-18:30 (corte Flex): cada 60 s", a_las(17, 0) == 60 and a_las(18, 5) == 60 and a_las(18, 29) == 60)
-check("18:30-19:00: cada 5 min", a_las(18, 30) == 300 and a_las(18, 59) == 300)
+check("17:00-19:30 (corte Flex y cierre del día, 01/12): cada 60 s",
+      all(a_las(h, m) == 60 for h, m in [(17, 0), (18, 5), (18, 30), (18, 59), (19, 0), (19, 15), (19, 29)]))
 S._hora_uruguay = lambda: dt.datetime(2026, 10, 8, 17, 30, tzinfo=UY)
 check("si un refresco tarda 45 s, espera >= 90 s", S._intervalo_auto_refresh(45) == 90)
+
+print("descanso: de 19:30 a 06:45 (01/12: trabajan hasta las 19:30)")
+_hu = S._hora_uruguay
+def desc(h, m):
+    S._hora_uruguay = lambda: dt.datetime(2026, 10, 8, h, m, tzinfo=UY)
+    return S._en_modo_descanso()
+check("19:00 y 19:29 todavía es horario de trabajo", not desc(19, 0) and not desc(19, 29))
+check("19:30, 23:00 y 06:44 es descanso", desc(19, 30) and desc(23, 0) and desc(6, 44) and desc(0, 0))
+check("06:45 y 12:00 es horario de trabajo", not desc(6, 45) and not desc(12, 0))
+S._hora_uruguay = _hu
+
+print("dos pedidos de refresco a la vez: corre uno solo (01/12)")
+_impl = S._refresh_pedidos_worker_cuenta_impl
+corridas = []; _ev = threading.Event()
+def _lento(cid, fd=None, fh=None):
+    corridas.append((cid, fd)); _ev.wait(2)
+S._refresh_pedidos_worker_cuenta_impl = _lento
+ths = [threading.Thread(target=S._refresh_pedidos_worker_cuenta, args=("cuenta_2",)) for _ in range(3)]
+for th in ths: th.start()
+time.sleep(0.3)
+check("3 pedidos simultáneos de la misma cuenta -> 1 refresco", len(corridas) == 1, corridas)
+th_o = threading.Thread(target=S._refresh_pedidos_worker_cuenta, args=("cuenta_9",)); th_o.start(); time.sleep(0.2)
+check("otra cuenta no espera a la primera", len(corridas) == 2, corridas)
+th_r = threading.Thread(target=S._refresh_pedidos_worker_cuenta, args=("cuenta_2", "2026-10-01", None)); th_r.start()
+time.sleep(0.2)
+check("uno con rango de fechas propio espera su turno (no se descarta)", len(corridas) == 2, corridas)
+_ev.set()
+for th in ths + [th_o, th_r]: th.join(3)
+check("…y corre cuando termina el anterior", ("cuenta_2", "2026-10-01") in corridas, corridas)
+_ev.clear(); _ev.set()
+S._refresh_pedidos_worker_cuenta("cuenta_2")
+check("terminado el anterior, el siguiente refresco corre normal", len(corridas) == 4, corridas)
+S._refresh_pedidos_worker_cuenta_impl = _impl
 
 print("el refresco NO se pausa con lotes activos")
 llamadas = []
@@ -41,7 +74,7 @@ n1 = len(llamadas)
 S._en_modo_descanso = lambda: True
 time.sleep(0.3); n_a = len(llamadas)
 time.sleep(0.4)
-check("en descanso (19:00-06:45) no refresca", len(llamadas) == n_a, (n_a, len(llamadas)))
+check("en descanso (19:30-06:45) no refresca", len(llamadas) == n_a, (n_a, len(llamadas)))
 S._pedidos_ml.clear()
 time.sleep(0.4)
 check("en descanso con memoria vacia, refresca igual (como antes)", len(llamadas) > n_a)
