@@ -1030,6 +1030,55 @@ def _registrar_orden_webhook(cuenta_id, pedido):
         return "fusionada"
 
 
+def _pedido_desde_orden(order, cuenta_id):
+    """Una orden de ML (JSON de /orders/search o /orders/{id}) → pedido del listado."""
+    tok   = _cuentas.get(cuenta_id, {})
+    oid   = str(order["id"])
+    items = []
+    for it in order.get("order_items", []):
+        item_data = it.get("item", {})
+        var_attrs = item_data.get("variation_attributes", [])
+        sku = ""
+        for attr in var_attrs:
+            if attr.get("name","").lower() in ("sku","seller_sku"):
+                sku = str(attr.get("value_name","")).strip(); break
+        if not sku:
+            sku = str(item_data.get("seller_sku") or item_data.get("seller_custom_field") or "").strip()
+        sku   = sku.upper() if sku else ""
+        color = next((a["value_name"] for a in var_attrs if "color" in a.get("name","").lower()), "")
+        talle = next((a["value_name"] for a in var_attrs
+                      if a.get("name","").lower() in ("talle","size","talha","talla")), "")
+        items.append({
+            "item_id": item_data.get("id",""), "titulo": item_data.get("title",""),
+            "sku": sku, "cantidad": it.get("quantity", 1),
+            "color": color, "talle": talle, "unit_price": it.get("unit_price", 0),
+        })
+    ship          = order.get("shipping") or {}
+    log_type      = (ship.get("logistic_type") or "").lower()
+    tipo_calculado = _calcular_tipo(log_type, order.get("tags",[]),
+                                    str(ship.get("id","")) if ship.get("id") else "")
+    return {
+        "order_id":     oid,
+        "pack_id":      str(order.get("pack_id","")) if order.get("pack_id") else "",
+        "fecha":        order.get("date_created","")[:10],
+        "fecha_cierre": order.get("date_closed","")[:10],
+        # ISO completo (con hora/offset) — el escritorio lo compara contra
+        # el horario de corte del canal para decidir "es de hoy vs mañana"
+        "fecha_ts":        order.get("date_created","") or "",
+        "fecha_cierre_ts": order.get("date_closed","") or "",
+        "comprador":    (order.get("buyer") or {}).get("nickname","")
+                        or str((order.get("buyer") or {}).get("id","")),
+        "total":        order.get("total_amount", 0),
+        "moneda":       order.get("currency_id","UYU"),
+        "items":        items,
+        "shipping_id":  str(ship.get("id","")) if ship.get("id") else "",
+        "logistica":    log_type, "tipo": tipo_calculado,
+        "estado_envio": "", "impreso": False,
+        "tags":         order.get("tags", []),
+        "_cuenta":      cuenta_id, "_nickname": tok.get("nickname", cuenta_id),
+    }
+
+
 def _ml_get_all_orders_cuenta(cuenta_id, fecha_desde=None, fecha_hasta=None):
     """
     Trae SOLO los pedidos PENDIENTES DE IMPRIMIR desde ML.
@@ -1090,49 +1139,7 @@ def _ml_get_all_orders_cuenta(cuenta_id, fecha_desde=None, fecha_hasta=None):
             break
         for order in results:
             oid   = str(order["id"])
-            items = []
-            for it in order.get("order_items", []):
-                item_data = it.get("item", {})
-                var_attrs = item_data.get("variation_attributes", [])
-                sku = ""
-                for attr in var_attrs:
-                    if attr.get("name","").lower() in ("sku","seller_sku"):
-                        sku = str(attr.get("value_name","")).strip(); break
-                if not sku:
-                    sku = str(item_data.get("seller_sku") or item_data.get("seller_custom_field") or "").strip()
-                sku   = sku.upper() if sku else ""
-                color = next((a["value_name"] for a in var_attrs if "color" in a.get("name","").lower()), "")
-                talle = next((a["value_name"] for a in var_attrs
-                              if a.get("name","").lower() in ("talle","size","talha","talla")), "")
-                items.append({
-                    "item_id": item_data.get("id",""), "titulo": item_data.get("title",""),
-                    "sku": sku, "cantidad": it.get("quantity", 1),
-                    "color": color, "talle": talle, "unit_price": it.get("unit_price", 0),
-                })
-            ship          = order.get("shipping") or {}
-            log_type      = (ship.get("logistic_type") or "").lower()
-            tipo_calculado = _calcular_tipo(log_type, order.get("tags",[]),
-                                            str(ship.get("id","")) if ship.get("id") else "")
-            pedidos[oid] = {
-                "order_id":     oid,
-                "pack_id":      str(order.get("pack_id","")) if order.get("pack_id") else "",
-                "fecha":        order.get("date_created","")[:10],
-                "fecha_cierre": order.get("date_closed","")[:10],
-                # ISO completo (con hora/offset) — el escritorio lo compara contra
-                # el horario de corte del canal para decidir "es de hoy vs mañana"
-                "fecha_ts":        order.get("date_created","") or "",
-                "fecha_cierre_ts": order.get("date_closed","") or "",
-                "comprador":    (order.get("buyer") or {}).get("nickname","")
-                                or str((order.get("buyer") or {}).get("id","")),
-                "total":        order.get("total_amount", 0),
-                "moneda":       order.get("currency_id","UYU"),
-                "items":        items,
-                "shipping_id":  str(ship.get("id","")) if ship.get("id") else "",
-                "logistica":    log_type, "tipo": tipo_calculado,
-                "estado_envio": "", "impreso": False,
-                "tags":         order.get("tags", []),
-                "_cuenta":      cuenta_id, "_nickname": tok.get("nickname", cuenta_id),
-            }
+            pedidos[oid] = _pedido_desde_orden(order, cuenta_id)
         total  = data.get("paging",{}).get("total",0)
         offset += limit
         if offset >= total:
@@ -1151,8 +1158,8 @@ def _ml_get_all_orders_cuenta(cuenta_id, fecha_desde=None, fecha_hasta=None):
     return pedidos_agrupados
 
 
-def _enriquecer_skus_cuenta(pedidos, cuenta_id):
-    # 1. Enriquecer SKUs faltantes
+def _completar_skus(pedidos, cuenta_id):
+    """Completa el SKU de los items que no lo traen (consulta /items de ML de a 20)."""
     item_ids_sin_sku = {it["item_id"]: True
                         for ped in pedidos.values()
                         for it in ped["items"]
@@ -1176,6 +1183,11 @@ def _enriquecer_skus_cuenta(pedidos, cuenta_id):
         for it in ped["items"]:
             if not it["sku"] and it["item_id"] in sku_map:
                 it["sku"] = sku_map[it["item_id"]]
+
+
+def _enriquecer_skus_cuenta(pedidos, cuenta_id):
+    # 1. Enriquecer SKUs faltantes
+    _completar_skus(pedidos, cuenta_id)
 
     # 2. Enriquecer shipments en paralelo
     from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -1292,7 +1304,145 @@ def _enriquecer_skus_cuenta(pedidos, cuenta_id):
     for ped in pedidos.values():
         if not ped.get("tipo") or ped.get("tipo") == "desconocido":
             ped["tipo"] = _calcular_tipo(ped.get("logistica",""), ped.get("tags",[]), ped.get("shipping_id",""))
+    try:
+        _completar_envios_incompletos(pedidos, cuenta_id)
+    except Exception as e:
+        logger.error(f"[PACK-CHECK] No se pudieron completar envíos ({cuenta_id}): {e}")
     return pedidos
+
+
+# ── Envíos incompletos (10/12, alejandro: venta de 3 productos, la app pidió 1) ──────────────────
+# La búsqueda de ML (/orders/search) tarda en mostrar todas las órdenes de una compra recién hecha (y a
+# veces alterna cuál devuelve): el refresco armaba el envío con 1 de 3 órdenes y PISABA el grupo completo
+# que había armado el webhook. Ahora, si ML dice que el envío tiene más unidades (shipping_items) que el
+# pedido, el servidor trae las órdenes que faltan (las que ya conocía por el webhook y las del pack) y las
+# suma. Mientras siga incompleto, /api/pedidos no lo ofrece a las PCs por unos minutos.
+_ordenes_ml_cache = {}         # order_id -> (ts, json de la orden o None)
+_packs_ml_cache = {}           # pack_id -> (ts, [order_ids])
+_incompleto_desde = {}         # (cuenta, ship) -> ts en que se lo vio incompleto por primera vez
+_incompleto_avisado = set()
+_OCULTAR_INCOMPLETO_S = 600    # pasado este tiempo se muestra igual (no se pierde la venta)
+
+
+def _unidades_pedido(p):
+    try:
+        return sum(int(i.get("cantidad", 0) or 0) for i in (p.get("items") or []))
+    except Exception:
+        return 0
+
+
+def _envio_incompleto(p):
+    """True si ML dice que el envío lleva más unidades que las que tiene el pedido."""
+    try:
+        return bool(p.get("shipping_id")) and int(p.get("unidades_envio") or 0) > _unidades_pedido(p)
+    except Exception:
+        return False
+
+
+def _cache_get(cache, clave, ttl):
+    ent = cache.get(clave)
+    return ent[1] if ent and time.time() - ent[0] < ttl else False
+
+
+def _cache_put(cache, clave, valor):
+    if len(cache) > 3000:
+        lim = time.time() - 3600
+        for k in [k for k, v in list(cache.items()) if v[0] < lim]:
+            cache.pop(k, None)
+    cache[clave] = (time.time(), valor)
+
+
+def _orden_ml(oid, cuenta_id):
+    o = _cache_get(_ordenes_ml_cache, oid, 600)
+    if o is not False and (o is not None or time.time() - _ordenes_ml_cache[oid][0] < 60):
+        return o
+    try:
+        r = _ml_get_cuenta(f"/orders/{oid}", cuenta_id)
+        o = r.json() if r.status_code == 200 else None
+    except Exception as e:
+        logger.debug(f"[PACK-CHECK] orden {oid}: {e}")
+        o = None
+    _cache_put(_ordenes_ml_cache, oid, o)
+    return o
+
+
+def _ordenes_del_pack(pack_id, cuenta_id):
+    ords = _cache_get(_packs_ml_cache, pack_id, 120)
+    if ords is not False:
+        return ords
+    ords = []
+    try:
+        r = _ml_get_cuenta(f"/packs/{pack_id}", cuenta_id)
+        if r.status_code == 200:
+            for o in (r.json() or {}).get("orders") or []:
+                oid = o.get("id") if isinstance(o, dict) else o
+                if oid:
+                    ords.append(str(oid))
+    except Exception as e:
+        logger.debug(f"[PACK-CHECK] pack {pack_id}: {e}")
+    _cache_put(_packs_ml_cache, pack_id, ords)
+    return ords
+
+
+def _completar_envios_incompletos(pedidos, cuenta_id):
+    incompletos = [p for p in pedidos.values() if _envio_incompleto(p)]
+    if not incompletos:
+        return
+    conocidas = {}                               # órdenes que el listado ya conocía (webhook), por envío
+    with _lock:
+        for q in _pedidos_ml.values():
+            if q.get("_cuenta") == cuenta_id and q.get("shipping_id"):
+                conocidas.setdefault(str(q["shipping_id"]), set()).update(
+                    str(o) for o in (q.get("_orders_agrupadas") or [q.get("order_id", "")]) if o)
+    for ped in incompletos:
+        ship  = str(ped["shipping_id"])
+        tiene = {str(o) for o in (ped.get("_orders_agrupadas") or [ped.get("order_id", "")])}
+        candidatas = set(conocidas.get(ship, set()))
+        if ped.get("pack_id"):
+            candidatas.update(_ordenes_del_pack(str(ped["pack_id"]), cuenta_id))
+        nuevas = {}
+        for oid in sorted(candidatas - tiene)[:10]:
+            o = _orden_ml(oid, cuenta_id)
+            if not o or o.get("status") != "paid":
+                continue
+            if str((o.get("shipping") or {}).get("id") or "") != ship:
+                continue
+            try:
+                nuevas[oid] = _pedido_desde_orden(o, cuenta_id)
+            except Exception as e:
+                logger.debug(f"[PACK-CHECK] orden {oid}: {e}")
+        if not nuevas:
+            continue
+        _completar_skus(nuevas, cuenta_id)
+        antes = _unidades_pedido(ped)
+        for q in nuevas.values():
+            _fusionar_orden_en(ped, q)
+        logger.info(f"[PACK-CHECK] envío {ship}: completado con las órdenes {sorted(nuevas)} "
+                    f"({antes} → {_unidades_pedido(ped)} de {ped.get('unidades_envio')} unidades)")
+
+
+def _ocultar_por_incompleto(p, ahora=None):
+    """/api/pedidos: un envío al que todavía le faltan órdenes no se ofrece a las PCs (no puede entrar
+    a medias en un lote). Pasados _OCULTAR_INCOMPLETO_S se muestra igual y queda en el log."""
+    clave = (p.get("_cuenta"), str(p.get("shipping_id", "")))
+    if not _envio_incompleto(p):
+        if clave in _incompleto_desde:
+            _incompleto_desde.pop(clave, None)
+            _incompleto_avisado.discard(clave)
+        return False
+    ahora = ahora or time.time()
+    if len(_incompleto_desde) > 2000:
+        for k in [k for k, t in list(_incompleto_desde.items()) if ahora - t > 86400]:
+            _incompleto_desde.pop(k, None); _incompleto_avisado.discard(k)
+    t0 = _incompleto_desde.setdefault(clave, ahora)
+    if ahora - t0 < _OCULTAR_INCOMPLETO_S:
+        return True
+    if clave not in _incompleto_avisado:
+        _incompleto_avisado.add(clave)
+        logger.warning(f"[PACK-CHECK] envío {clave[1]} sigue incompleto tras {_OCULTAR_INCOMPLETO_S // 60} min "
+                       f"(ML {p.get('unidades_envio')} uds, pedido {_unidades_pedido(p)}): se muestra igual "
+                       f"(órdenes {p.get('_orders_agrupadas') or [p.get('order_id')]})")
+    return False
 
 
 def _ml_get_all_orders():
@@ -3804,6 +3954,9 @@ def api_pedidos():
         return jsonify({"ok": False, "msg": "login", "pedidos": []}), 200
     with _lock:
         pedidos = _pv_values()
+    # Envío al que todavía le faltan órdenes (ML tarda en mostrarlas): no se ofrece por unos minutos
+    _ahora = time.time()
+    pedidos = [p for p in pedidos if not _ocultar_por_incompleto(p, _ahora)]
     # Ventas ya impresas por Logibot (registro por envío): SOLO en la copia de la respuesta
     pedidos = [_impresa_en_respuesta(p) for p in pedidos]
     for i, p in enumerate(pedidos):
@@ -5389,12 +5542,21 @@ def _procesar_notificacion_orden(order_id, user_id):
                         logistica = (sd.get("logistic") or {}).get("type","") or sd.get("logistic_type","")
                         status    = sd.get("status","")
                         substatus = sd.get("substatus","")
+                        try:
+                            _uds_ml = sum(int(x.get("quantity") or 0) for x in (sd.get("shipping_items") or []))
+                        except Exception:
+                            _uds_ml = 0
                         with _lock:
                             p = _pedidos_ml.get(str(order_id))
+                            if p is None:     # ya fusionada en otro pedido del mismo envío
+                                p = next((q for q in _pedidos_ml.values()
+                                          if str(order_id) in (q.get("_orders_agrupadas") or [])), None)
                             if p:
                                 p["logistica"] = logistica; p["estado_envio"] = status
                                 p["substatus"] = substatus
                                 p["tipo"] = _calcular_tipo(logistica, p.get("tags",[]), ship_id)
+                                if _uds_ml:
+                                    p["unidades_envio"] = _uds_ml
                 except Exception as e:
                     logger.debug(f"[WEBHOOK] No se pudo consultar shipment {ship_id}: {e}")
             threading.Thread(target=_fetch_ship_now, daemon=True).start()
