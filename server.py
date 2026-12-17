@@ -1079,71 +1079,109 @@ def _pedido_desde_orden(order, cuenta_id):
     }
 
 
+# 17/12/2026: ML mandó a la colecta del día 233 ventas "Para Navidad" compradas semanas antes. La búsqueda
+# miraba solo 3 días (la app pide 7) y cada refresco las sacaba de la lista: nunca llegaban a las PCs.
+_DIAS_PENDIENTES    = 45      # ventana mínima de la búsqueda de pendientes (un fecha_desde más corto no la achica)
+_MAX_PEDIDOS_PEND   = 1500    # tope de seguridad (antes 400: cortaba primero las más viejas)
+_buffered_omitidos  = {}      # shipping_id → ts: retenida por ML y todavía no liberada (no se reconsulta por 10 min)
+_BUFFERED_REVISAR_S = 600
+_buffered_rechazado = {"avisado": False}
+
+
 def _ml_get_all_orders_cuenta(cuenta_id, fecha_desde=None, fecha_hasta=None):
     """
     Trae SOLO los pedidos PENDIENTES DE IMPRIMIR desde ML.
     Filtra directo en la query con shipping.substatus=ready_to_print,
     así no bajamos miles de pedidos ya procesados.
-    Rango por defecto: últimos 3 días (suficiente para pendientes).
+    Rango: SIEMPRE al menos los últimos _DIAS_PENDIENTES días. Una venta pendiente no puede quedar
+    afuera por vieja (ventas "Para Navidad" que ML programa para despachar semanas después).
+    Además trae las 'buffered' (ML retiene la etiqueta): el refresco se queda solo con las Colecta que
+    ML ya liberó (ver _filtrar_retenidas).
     """
     tok = _cuentas.get(cuenta_id, {})
     uid = tok.get("user_id")
     if not uid:
         return {}
-    # 3 días es suficiente: un pedido pendiente de imprimir no tiene
-    # más de 2-3 días de antigüedad en operación normal
-    if not fecha_desde:
-        fecha_desde = (datetime.now() - timedelta(days=3)).strftime("%Y-%m-%dT00:00:00.000-00:00")
-    else:
-        fecha_desde = f"{fecha_desde}T00:00:00.000-00:00"
+    _desde_min = datetime.now() - timedelta(days=_DIAS_PENDIENTES)
+    _desde = _desde_min
+    if fecha_desde:
+        try:
+            _desde = min(datetime.strptime(str(fecha_desde)[:10], "%Y-%m-%d"), _desde_min)
+        except Exception:
+            _desde = _desde_min
+    fecha_desde = _desde.strftime("%Y-%m-%dT00:00:00.000-00:00")
     if not fecha_hasta:
         fecha_hasta = (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%dT23:59:59.000-00:00")
     else:
         fecha_hasta = f"{fecha_hasta}T23:59:59.000-00:00"
 
-    pedidos = {}
-    offset  = 0
-    limit   = 50
-    MAX_PEDIDOS = 400   # tope de seguridad
-    while True:
-        if len(pedidos) >= MAX_PEDIDOS:
-            logger.info(f"[ML] Tope de {MAX_PEDIDOS} pedidos alcanzado")
-            break
+    def _buscar(substatus):
+        """Órdenes pagas con ese substatus de envío. None si ML rechaza el filtro (400 en la 1.ª página)."""
+        res, offset, limit = {}, 0, 50
+        while offset < 10000:
+            if len(res) >= _MAX_PEDIDOS_PEND:
+                logger.warning(f"[ML] Tope de {_MAX_PEDIDOS_PEND} pedidos '{substatus}' alcanzado")
+                break
+            r = _ml_get_cuenta("/orders/search", cuenta_id, params={
+                "seller": uid, "order.status": "paid",
+                "shipping.substatus": substatus,
+                "order.date_created.from": fecha_desde, "order.date_created.to": fecha_hasta,
+                "offset": offset, "limit": limit, "sort": "date_desc",
+            })
+            if r.status_code != 200:
+                if offset == 0 and r.status_code == 400:
+                    return None
+                break
+            data    = r.json()
+            results = data.get("results", [])
+            if not results:
+                break
+            for order in results:
+                res[str(order["id"])] = _pedido_desde_orden(order, cuenta_id)
+            total  = data.get("paging", {}).get("total", 0)
+            offset += limit
+            if offset >= total:
+                break
+        return res
+
+    # ── FILTRO CLAVE: solo los que se pueden imprimir ──────────────
+    pedidos = _buscar("ready_to_print")
+    if pedidos is None:
+        # Si ML rechaza el filtro shipping.substatus, reintentar sin él
+        logger.warning("[ML] Filtro shipping.substatus rechazado — "
+                       "reintentando sin filtro (solo 2 días)")
+        pedidos = {}
+        _fd2 = (datetime.now() - timedelta(days=2)).strftime("%Y-%m-%dT00:00:00.000-00:00")
         r = _ml_get_cuenta("/orders/search", cuenta_id, params={
             "seller": uid, "order.status": "paid",
-            # ── FILTRO CLAVE: solo los que se pueden imprimir ──────────────
-            "shipping.substatus": "ready_to_print",
-            "order.date_created.from": fecha_desde, "order.date_created.to": fecha_hasta,
-            "offset": offset, "limit": limit, "sort": "date_desc",
+            "order.date_created.from": _fd2,
+            "order.date_created.to": fecha_hasta,
+            "offset": 0, "limit": 50, "sort": "date_desc",
         })
-        if r.status_code != 200:
-            # Si ML rechaza el filtro shipping.substatus, reintentar sin él
-            if offset == 0 and r.status_code == 400:
-                logger.warning("[ML] Filtro shipping.substatus rechazado — "
-                               "reintentando sin filtro (solo 2 días)")
-                _fd2 = (datetime.now() - timedelta(days=2)).strftime(
-                    "%Y-%m-%dT00:00:00.000-00:00")
-                r = _ml_get_cuenta("/orders/search", cuenta_id, params={
-                    "seller": uid, "order.status": "paid",
-                    "order.date_created.from": _fd2,
-                    "order.date_created.to": fecha_hasta,
-                    "offset": offset, "limit": limit, "sort": "date_desc",
-                })
-                if r.status_code != 200:
-                    break
-            else:
-                break
-        data    = r.json()
-        results = data.get("results", [])
-        if not results:
-            break
-        for order in results:
-            oid   = str(order["id"])
-            pedidos[oid] = _pedido_desde_orden(order, cuenta_id)
-        total  = data.get("paging",{}).get("total",0)
-        offset += limit
-        if offset >= total:
-            break
+        if r.status_code == 200:
+            for order in (r.json() or {}).get("results", []):
+                pedidos[str(order["id"])] = _pedido_desde_orden(order, cuenta_id)
+
+    # ── Colecta retenida por ML ('buffered'): entra solo si ML ya la liberó ──────────────
+    try:
+        retenidas = _buscar("buffered")
+    except Exception as e:
+        retenidas = {}
+        logger.warning(f"[ML] No se pudo buscar las retenidas (buffered): {e}")
+    if retenidas is None:
+        if not _buffered_rechazado["avisado"]:
+            logger.warning("[ML] ML no acepta shipping.substatus=buffered — se sigue sin las retenidas")
+            _buffered_rechazado["avisado"] = True
+    else:
+        _ahora = time.time()
+        for oid, p in retenidas.items():
+            if oid in pedidos:
+                continue
+            ship = p.get("shipping_id", "")
+            if ship and _ahora - _buffered_omitidos.get(ship, 0) < _BUFFERED_REVISAR_S:
+                continue
+            p["_via_buffered"] = True
+            pedidos[oid] = p
 
     # ══ Agrupar por SHIPPING_ID — 1 shipping_id = 1 etiqueta ══════════════
     # La etiqueta se descarga con /shipment_labels?shipment_ids=XXX
@@ -1156,6 +1194,27 @@ def _ml_get_all_orders_cuenta(cuenta_id, fecha_desde=None, fecha_hasta=None):
         logger.info(f"[PACK] {_n_orig} órdenes de ML → {_n_final} etiquetas "
                     f"({_n_orig - _n_final} órdenes comparten shipping_id)")
     return pedidos_agrupados
+
+
+def _filtrar_retenidas(pedidos):
+    """Una Colecta 'buffered' traída por la búsqueda queda en la lista solo si ML ya la liberó: la regla de
+    _enriquecer_skus_cuenta la pasa a 'ready_to_print' cuando la fecha de buffering es hoy o antes. Las demás
+    (fecha futura, sin fecha, otra logística) no entran y no se vuelven a consultar por 10 minutos."""
+    ahora, quedan, liberadas = time.time(), {}, 0
+    for oid, p in pedidos.items():
+        if not p.pop("_via_buffered", False):
+            quedan[oid] = p
+            continue
+        if (p.get("logistica") == "cross_docking" and p.get("substatus") == "ready_to_print"
+                and not p.get("impreso")):
+            quedan[oid] = p
+            liberadas += 1
+        elif p.get("shipping_id"):
+            _buffered_omitidos[p["shipping_id"]] = ahora
+    if len(_buffered_omitidos) > 5000:
+        for k in [k for k, t in _buffered_omitidos.items() if ahora - t > _BUFFERED_REVISAR_S]:
+            _buffered_omitidos.pop(k, None)
+    return quedan, liberadas
 
 
 def _completar_skus(pedidos, cuenta_id):
@@ -1484,10 +1543,15 @@ def _refresh_pedidos_worker_cuenta_impl(cuenta_id, fecha_desde=None, fecha_hasta
     try:
         pedidos = _ml_get_all_orders_cuenta(cuenta_id, fecha_desde, fecha_hasta)
         pedidos = _enriquecer_skus_cuenta(pedidos, cuenta_id)
+        pedidos, _n_liberadas = _filtrar_retenidas(pedidos)
         for p in pedidos.values():
             p["_cuenta"] = cuenta_id
+        _lim3     = (datetime.now(timezone(timedelta(hours=-3))) - timedelta(days=3)).strftime("%Y-%m-%d")
+        _n_viejas = sum(1 for p in pedidos.values() if (p.get("fecha") or "9999") < _lim3)
         logger.info(f"[REFRESH] {cuenta_id}: {len(pedidos)} pedidos "
-                    f"pendientes de imprimir traídos de ML")
+                    f"pendientes de imprimir traídos de ML"
+                    + (f" ({_n_viejas} comprados hace más de 3 días; {_n_liberadas} liberados de buffered)"
+                       if (_n_viejas or _n_liberadas) else ""))
         with _lock:
             # Contar pedidos nuevos ANTES de reemplazar
             antes_ids  = {oid for oid, p in _pedidos_ml.items()
@@ -3948,6 +4012,34 @@ def api_cuenta_logout(cuenta_id):
 # API PEDIDOS ML
 # ═══════════════════════════════════════════════════════════════════════════════
 
+def _entrega_comprador_aparte(p, hoy, limite_viejo):
+    """La app (≤4.1.42) esconde una venta en "otros días" si la menor de limite_despacho / handling_limit /
+    delivery_time es futura. delivery_time es cuándo la RECIBE el comprador, no cuándo se despacha: en una
+    Colecta lista para imprimir comprada hace más de 3 días (ventas "Para Navidad" que ML manda a la colecta
+    de hoy) viaja aparte como delivery_time_ml. Solo en la copia de la respuesta; un handling_limit futuro
+    (despacho de otro día) se respeta."""
+    dt = (p.get("delivery_time") or "").strip()
+    if (not dt or p.get("handling_limit") or p.get("limite_despacho")
+            or (p.get("logistica") or "") != "cross_docking"
+            or (p.get("substatus") or "") != "ready_to_print"
+            or (p.get("fecha") or "9999") >= limite_viejo):
+        return p
+    try:
+        f = datetime.fromisoformat(dt.replace("Z", "+00:00"))
+        f = f.astimezone(timezone(timedelta(hours=-3))).date() if f.tzinfo else f.date()
+    except Exception:
+        try:
+            f = datetime.strptime(dt[:10], "%Y-%m-%d").date()
+        except Exception:
+            return p
+    if f <= hoy:
+        return p
+    q = dict(p)
+    q["delivery_time_ml"] = dt
+    q["delivery_time"]    = ""
+    return q
+
+
 @app.route("/api/pedidos")
 def api_pedidos():
     if not _tn_cuentas():
@@ -3959,6 +4051,9 @@ def api_pedidos():
     pedidos = [p for p in pedidos if not _ocultar_por_incompleto(p, _ahora)]
     # Ventas ya impresas por Logibot (registro por envío): SOLO en la copia de la respuesta
     pedidos = [_impresa_en_respuesta(p) for p in pedidos]
+    _hoy_uy = datetime.now(timezone(timedelta(hours=-3))).date()
+    _lim_v  = (_hoy_uy - timedelta(days=3)).isoformat()
+    pedidos = [_entrega_comprador_aparte(p, _hoy_uy, _lim_v) for p in pedidos]
     for i, p in enumerate(pedidos):
         log = p.get("logistica","")
         if log and (not p.get("tipo") or p.get("tipo") == "desconocido"):
@@ -4577,7 +4672,7 @@ def _api_etiqueta_impl(order_id):
         real_oid = order_id
         if not pedido and len(order_id) >= 8:
             for k, v in snap.items():
-                if str(k).endswith(order_id[-8:]) or str(k)[:8] == order_id[:8]:
+                if str(k).endswith(order_id[-8:]):   # (antes también por los 8 primeros: casaba con CUALQUIER pedido)
                     pedido = v; real_oid = str(k); break
         if not pedido:
             for p_num, p_data in snap_lote.items():
