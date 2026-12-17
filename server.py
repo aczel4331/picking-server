@@ -4235,6 +4235,126 @@ def api_diag_colecta():
                     "detalle_sin_logistica": sin_logistica[:20]})
 
 
+@app.route("/api/diag-pendientes-ml")
+@requiere_api_key
+def api_diag_pendientes_ml():
+    """Diagnóstico de SOLO LECTURA (17/12, ventas "Para Navidad"): qué estado de envío tienen en ML las ventas
+    pagas recientes. Solo /orders/search, /orders/{id} y /shipments/{id}; NUNCA /shipment_labels (bajar la
+    etiqueta la marca impresa en ML). No devuelve nombres ni direcciones."""
+    from concurrent.futures import ThreadPoolExecutor
+    from collections import Counter
+    cuenta_id = (request.args.get("cuenta") or "cuenta_2").strip()
+    if cuenta_id not in _cuentas:
+        return jsonify({"ok": False, "msg": "cuenta desconocida"}), 404
+    try:
+        dias = max(1, min(int(request.args.get("dias", 3)), 60))
+        maxo = max(0, min(int(request.args.get("max", 300)), 1000))
+    except Exception:
+        return jsonify({"ok": False, "msg": "parámetros inválidos"}), 400
+    try:
+        _token_valido_cuenta(cuenta_id)
+    except Exception:
+        pass
+    uid = _cuentas[cuenta_id].get("user_id")
+    base = {"seller": uid,
+            "order.date_created.from": (datetime.now() - timedelta(days=dias)).strftime("%Y-%m-%dT00:00:00.000-00:00"),
+            "order.date_created.to": (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%dT23:59:59.000-00:00")}
+
+    def _buscar(extra, offset=0, limit=1):
+        q = dict(base); q.update(extra); q.update(offset=offset, limit=limit, sort="date_desc")
+        return _ml_get_cuenta("/orders/search", cuenta_id, params=q)
+
+    def _total(extra):
+        try:
+            r = _buscar(extra)
+            return (r.json().get("paging") or {}).get("total") if r.status_code == 200 else f"HTTP {r.status_code}"
+        except Exception as e:
+            return f"error {e}"
+
+    tot = {"todas": _total({}), "pagas": _total({"order.status": "paid"})}
+    for st in ("confirmed", "payment_required", "payment_in_process", "partially_paid", "cancelled"):
+        tot["orden_" + st] = _total({"order.status": st})
+    for sub in ("ready_to_print", "buffered", "printed", "ready_for_pickup", "in_packing_list", "in_hub",
+                "picked_up", "ready_to_pack", "waiting_for_withdrawal"):
+        tot["pagas_sub_" + sub] = _total({"order.status": "paid", "shipping.substatus": sub})
+    for st in ("pending", "handling", "ready_to_ship", "shipped"):
+        tot["pagas_envio_" + st] = _total({"order.status": "paid", "shipping.status": st})
+
+    _LT = ("buffering", "estimated_handling_limit", "estimated_delivery_time", "estimated_schedule_limit",
+           "estimated_delivery_limit", "shipping_method")
+
+    def _ship_seguro(sd):
+        lt = sd.get("lead_time") or {}
+        return {"id": sd.get("id"), "status": sd.get("status"), "substatus": sd.get("substatus"),
+                "logistic": (sd.get("logistic") or {}).get("type") or sd.get("logistic_type"),
+                "mode": (sd.get("logistic") or {}).get("mode") or sd.get("mode"),
+                "tags": sd.get("tags"), "date_created": sd.get("date_created"),
+                "last_updated": sd.get("last_updated"),
+                "lead_time": {k: lt.get(k) for k in _LT if k in lt},
+                "substatus_history": (sd.get("substatus_history") or [])[-4:]}
+
+    def _ship(sid):
+        try:
+            r = _ml_get_cuenta(f"/shipments/{sid}", cuenta_id)
+            return _ship_seguro(r.json()) if r.status_code == 200 else {"id": sid, "error": f"HTTP {r.status_code}"}
+        except Exception as e:
+            return {"id": sid, "error": str(e)[:120]}
+
+    ordenes = []
+    off = 0
+    while len(ordenes) < maxo and off < 10000:
+        try:
+            r = _buscar({"order.status": "paid"}, offset=off, limit=50)
+        except Exception:
+            break
+        if r.status_code != 200:
+            break
+        res = r.json().get("results", [])
+        if not res:
+            break
+        ordenes.extend(res)
+        off += 50
+    ordenes = ordenes[:maxo]
+    por_ship = {}
+    for o in ordenes:
+        sid = str((o.get("shipping") or {}).get("id") or "")
+        if sid:
+            por_ship.setdefault(sid, []).append(o)
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        envios = dict(zip(por_ship, ex.map(_ship, list(por_ship))))
+    conteo, tags_envio, tags_orden, ejemplos = Counter(), Counter(), Counter(), {}
+    for sid, sd in envios.items():
+        clave = f"{sd.get('status')}/{sd.get('substatus')}/{sd.get('logistic')}"
+        conteo[clave] += 1
+        for t in sd.get("tags") or []:
+            tags_envio[f"{clave} · {t}"] += 1
+        o = por_ship[sid][0]
+        for t in o.get("tags") or []:
+            tags_orden[f"{clave} · {t}"] += 1
+        if len(ejemplos.setdefault(clave, [])) < 4:
+            ejemplos[clave].append({"order_id": str(o.get("id")), "pack_id": o.get("pack_id"),
+                                    "date_created": o.get("date_created"), "order_tags": o.get("tags"),
+                                    "context": o.get("context"), "envio": sd})
+    pedidas = {}
+    for sid in [x.strip() for x in (request.args.get("ship") or "").split(",") if x.strip().isdigit()][:20]:
+        pedidas["envio_" + sid] = _ship(sid)
+    for oid in [x.strip() for x in (request.args.get("orden") or "").split(",") if x.strip().isdigit()][:20]:
+        try:
+            r = _ml_get_cuenta(f"/orders/{oid}", cuenta_id)
+            o = r.json() if r.status_code == 200 else {}
+            pedidas["orden_" + oid] = ({"status": o.get("status"), "tags": o.get("tags"), "pack_id": o.get("pack_id"),
+                                        "date_created": o.get("date_created"), "context": o.get("context"),
+                                        "shipping": (o.get("shipping") or {}).get("id")}
+                                       if o else {"error": f"HTTP {r.status_code}"})
+        except Exception as e:
+            pedidas["orden_" + oid] = {"error": str(e)[:120]}
+    return jsonify({"ok": True, "cuenta": cuenta_id, "dias": dias, "totales_busqueda": tot,
+                    "muestra_ordenes": len(ordenes), "muestra_envios": len(envios),
+                    "por_estado_envio": dict(conteo.most_common()),
+                    "tags_envio": dict(tags_envio.most_common(40)), "tags_orden": dict(tags_orden.most_common(40)),
+                    "ejemplos": ejemplos, "pedidas": pedidas})
+
+
 @app.route("/api/diag-sku/<sku>")
 def api_diag_sku(sku):
     sku = sku.strip().upper()
